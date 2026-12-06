@@ -146,7 +146,11 @@ async function teacherHasClass(env, who, classId) {
   const row = await env.DB.prepare(
     "SELECT 1 AS ok FROM teacher_classes WHERE teacher_id=? AND class_id=?"
   ).bind(who.sub, String(classId)).first();
-  return !!row;
+  if (row) return true;
+  const primary = await env.DB.prepare(
+    "SELECT 1 AS ok FROM users WHERE id=? AND class_id=? AND role='teacher'"
+  ).bind(who.sub, String(classId)).first();
+  return !!primary;
 }
 
 
@@ -462,11 +466,12 @@ async function handle(req, env) {
       }, 401);
     }
 
-    const teacherClasses = user.role === "teacher"
+    let teacherClasses = user.role === "teacher"
       ? (await env.DB.prepare(
           "SELECT class_id FROM teacher_classes WHERE teacher_id=? ORDER BY class_id"
         ).bind(user.id).all()).results.map(x => x.class_id)
       : [user.class_id];
+    if (user.role === "teacher" && !teacherClasses.length) teacherClasses = [user.class_id];
 
     const token = await sign({
       sub: user.id,
