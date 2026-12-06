@@ -625,7 +625,7 @@ async function handle(req, env) {
       ).all();
     } else {
       q = await env.DB.prepare(
-        "SELECT a.*,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id WHERE a.class_id=? OR a.class_id='all' ORDER BY a.created_at DESC LIMIT 100"
+        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id WHERE a.class_id=? OR a.class_id='all' ORDER BY a.created_at DESC LIMIT 100"
       ).bind(cls).all();
     }
 
