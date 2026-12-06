@@ -1379,9 +1379,15 @@ async function handle(req, env) {
       return json({ error: "غير مسموح" }, 403);
     }
 
+    const messageClass = who.role === "teacher" && u.searchParams.get("class_id")
+      ? String(u.searchParams.get("class_id"))
+      : who.class_id;
+    if (who.role === "teacher" && !(await teacherHasClass(env, who, messageClass))) {
+      return json({ error:"غير مسموح لهذا الفصل" },403);
+    }
     const { results } = await env.DB.prepare(
-      "SELECT m.*,u.display_name AS sender_name,u.username AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND (m.sender_id=? OR m.recipient_id=? OR m.recipient_id IS NULL) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=m.sender_id AND b.blocked_id=?) ORDER BY m.created_at DESC"
-    ).bind(who.class_id,who.sub,who.sub,who.sub).all();
+      "SELECT m.*,u.display_name AS sender_name,u.username AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND (m.sender_id=? OR m.recipient_id=? OR m.recipient_id IS NULL) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id=m.sender_id AND b.blocked_id=?) OR (b.blocker_id=? AND b.blocked_id=m.sender_id)) ORDER BY m.created_at DESC"
+    ).bind(messageClass,who.sub,who.sub,who.sub,who.sub).all();
 
     return json({ messages: results });
   }
@@ -1396,24 +1402,23 @@ async function handle(req, env) {
     }
 
     if (who.role === "admin") {
-      if (
-        !["11", "12", "13"].includes(String(b.class_id)) ||
-        !b.recipient_id
-      ) {
-        return json({
-          error: "حدد الفصل والرسالة الأصلية"
-        }, 400);
+      const adminClass = String(b.class_id || "");
+      const adminRecipient = b.recipient_id ? String(b.recipient_id) : null;
+      if (!["11", "12", "13"].includes(adminClass)) {
+        return json({ error: "حدد الفصل" }, 400);
+      }
+      if (adminRecipient) {
+        const recipient = await env.DB.prepare(
+          "SELECT id,class_id FROM users WHERE id=? AND enabled=1"
+        ).bind(adminRecipient).first();
+        if (!recipient || recipient.class_id !== adminClass) {
+          return json({ error:"المستلم غير موجود في هذا الفصل" },404);
+        }
       }
 
       await env.DB.prepare(
         "INSERT INTO messages(id,class_id,sender_id,recipient_id,body) VALUES(?,?,?,?,?)"
-      ).bind(
-        id(),
-        String(b.class_id),
-        "admin",
-        b.recipient_id,
-        String(b.body).trim()
-      ).run();
+      ).bind(id(),adminClass,"admin",adminRecipient,String(b.body).trim()).run();
 
       return json({ ok: true });
     }
