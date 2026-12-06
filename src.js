@@ -621,7 +621,7 @@ async function handle(req, env) {
 
     if (cls === "all") {
       q = await env.DB.prepare(
-        "SELECT a.*,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id ORDER BY a.created_at DESC LIMIT 100"
+        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id ORDER BY a.created_at DESC LIMIT 100"
       ).all();
     } else {
       q = await env.DB.prepare(
@@ -668,12 +668,14 @@ async function handle(req, env) {
 
   const announcementDelete = p.match(/^\/api\/announcements\/([^/]+)$/);
   if (announcementDelete && req.method === "DELETE") {
-    if (who.role !== "admin") {
-      return json({ error: "غير مسموح" }, 403);
+    const announcement = await env.DB.prepare("SELECT sender_id FROM announcement_authors WHERE announcement_id=?").bind(announcementDelete[1]).first();
+    if (who.role !== "admin" && (!announcement || announcement.sender_id !== who.sub)) {
+      return json({ error: "يمكنك حذف إعلاناتك فقط" }, 403);
     }
     const result = await env.DB.prepare(
       "DELETE FROM announcements WHERE id=?"
     ).bind(announcementDelete[1]).run();
+    await env.DB.prepare("DELETE FROM announcement_authors WHERE announcement_id=?").bind(announcementDelete[1]).run();
     return json({ ok: true, changes: result.meta?.changes || 0 });
   }
 
@@ -1343,8 +1345,8 @@ async function handle(req, env) {
     }
     if (term.length < 2) return json({ users:[] });
     const { results } = await env.DB.prepare(
-      "SELECT id,username,display_name,role,class_id FROM users WHERE enabled=1 AND id<>? AND class_id=? AND (username LIKE ? OR display_name LIKE ?) ORDER BY display_name LIMIT 20"
-    ).bind(who.sub,peopleClass,"%"+term+"%","%"+term+"%").all();
+      "SELECT id,username,role,class_id FROM users WHERE enabled=1 AND id<>? AND class_id=? AND username LIKE ? ORDER BY username LIMIT 20"
+    ).bind(who.sub,peopleClass,"%"+term+"%").all();
     return json({ users:results });
   }
 
@@ -1407,6 +1409,17 @@ async function handle(req, env) {
     ).bind(messageClass,who.sub,who.sub,who.sub,who.sub).all();
 
     return json({ messages: results });
+  }
+
+  const messageDelete = p.match(/^\/api\/messages\/([^/]+)$/);
+  if (messageDelete && req.method === "DELETE") {
+    const message = await env.DB.prepare("SELECT id,sender_id FROM messages WHERE id=?").bind(messageDelete[1]).first();
+    if (!message) return json({ error: "الرسالة غير موجودة" }, 404);
+    if (who.role !== "admin" && message.sender_id !== who.sub) {
+      return json({ error: "يمكنك حذف الرسائل التي أرسلتها فقط" }, 403);
+    }
+    await env.DB.prepare("DELETE FROM messages WHERE id=?").bind(messageDelete[1]).run();
+    return json({ ok: true });
   }
 
   if (p === "/api/messages" && req.method === "POST") {
