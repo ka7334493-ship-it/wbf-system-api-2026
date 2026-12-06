@@ -515,6 +515,30 @@ async function handle(req, env) {
   }
 
 
+  // إحصائيات لوحة قيادة الإدارة
+
+  if (p === "/api/admin/stats" && req.method === "GET") {
+    if (who.role !== "admin") return json({ error: "غير مسموح" }, 403);
+    const students = await env.DB.prepare("SELECT COUNT(*) AS count FROM users WHERE role='student' AND enabled=1").first();
+    const scores = await env.DB.prepare("SELECT COUNT(*) AS attempts, SUM(CASE WHEN total>0 AND score*1.0/total>=0.9 THEN 1 ELSE 0 END) AS above90, SUM(CASE WHEN total>0 AND score>=total THEN 1 ELSE 0 END) AS full_marks, AVG(CASE WHEN total>0 THEN score*100.0/total END) AS average_percent FROM results").first();
+    const preferred = await env.DB.prepare("SELECT preferred_subject AS subject, COUNT(*) AS count FROM student_profiles WHERE TRIM(COALESCE(preferred_subject,''))<>'' GROUP BY preferred_subject ORDER BY count DESC LIMIT 1").first();
+    const active = await env.DB.prepare("SELECT u.id,u.display_name,u.username, (SELECT COUNT(*) FROM messages m WHERE m.sender_id=u.id) + (SELECT COUNT(*) FROM announcement_authors a WHERE a.sender_id=u.id) AS activity FROM users u WHERE u.enabled=1 ORDER BY activity DESC,u.display_name LIMIT 1").first();
+    const activeCount = await env.DB.prepare("SELECT COUNT(*) AS count FROM users WHERE role='student' AND enabled=1").first();
+    const avg = Number(scores?.average_percent || 0);
+    const level = !Number(scores?.attempts) ? "لا توجد نتائج كافية بعد" : avg>=85 ? "ممتاز" : avg>=70 ? "جيد جدًا" : avg>=50 ? "متوسط" : "يحتاج إلى متابعة";
+    return json({
+      students: Number(students?.count || 0),
+      attempts: Number(scores?.attempts || 0),
+      above90: Number(scores?.above90 || 0),
+      fullMarks: Number(scores?.full_marks || 0),
+      averagePercent: Math.round(avg*10)/10,
+      academicLevel: level,
+      preferredSubject: preferred?.subject || "لا توجد بيانات",
+      preferredSubjectCount: Number(preferred?.count || 0),
+      mostActive: active ? { name: active.display_name, username: active.username, activity: Number(active.activity || 0) } : null
+    });
+  }
+
   // المستخدمون
 
   if (p === "/api/users" && req.method === "GET") {
@@ -600,11 +624,10 @@ async function handle(req, env) {
   // الإعلانات
 
   if (p === "/api/announcements" && req.method === "GET") {
+    const requestedClass = String(u.searchParams.get("class_id") || "");
     const cls = who.role === "admin"
-      ? String(u.searchParams.get("class_id") || "all")
-      : (who.role === "teacher" && u.searchParams.get("class_id")
-          ? String(u.searchParams.get("class_id"))
-          : who.class_id);
+      ? (requestedClass || "all")
+      : (requestedClass === "all" ? "all" : who.class_id);
 
     if (who.role === "teacher" && cls !== "all" && !(await teacherHasClass(env, who, cls))) {
       return json({ error: "غير مسموح لهذا الفصل" }, 403);
@@ -633,20 +656,20 @@ async function handle(req, env) {
   }
 
   if (p === "/api/announcements" && req.method === "POST") {
-    if (!["admin", "teacher"].includes(who.role)) {
+    if (!["admin", "teacher", "student"].includes(who.role)) {
       return json({ error: "غير مسموح" }, 403);
     }
 
     const b = await req.json();
-    const cls = String(b.class_id || "");
-
+    const cls = String(b.class_id || "all");
+    const hasText = String(b.title || "").trim() || String(b.body || "").trim();
     if (
       !["11", "12", "13", "all"].includes(cls) ||
-      !String(b.title || "").trim() ||
-      !String(b.body || "").trim() ||
-      (who.role === "teacher" && (cls === "all" || !(await teacherHasClass(env, who, cls))))
+      !hasText ||
+      (who.role === "student" && cls !== "all") ||
+      (who.role === "teacher" && cls !== "all" && !(await teacherHasClass(env, who, cls)))
     ) {
-      return json({ error: "أكمل بيانات الإعلان أو اختر فصلًا مسموحًا" }, 400);
+      return json({ error: "أكمل الإعلان واختر نطاقًا مسموحًا" }, 400);
     }
 
     const announcementId = id();
@@ -655,8 +678,8 @@ async function handle(req, env) {
     ).bind(
       announcementId,
       cls,
-      String(b.title).trim(),
-      String(b.body).trim()
+      String(b.title || "").trim(),
+      String(b.body || "").trim()
     ).run();
 
     await env.DB.prepare(
@@ -669,7 +692,7 @@ async function handle(req, env) {
   const announcementDelete = p.match(/^\/api\/announcements\/([^/]+)$/);
   if (announcementDelete && req.method === "DELETE") {
     const announcement = await env.DB.prepare("SELECT sender_id FROM announcement_authors WHERE announcement_id=?").bind(announcementDelete[1]).first();
-    if (who.role !== "admin" && (!announcement || announcement.sender_id !== who.sub)) {
+    if (!announcement || announcement.sender_id !== who.sub) {
       return json({ error: "يمكنك حذف إعلاناتك فقط" }, 403);
     }
     const result = await env.DB.prepare(
@@ -1387,9 +1410,10 @@ async function handle(req, env) {
         return json({ error: "حدد الفصل" }, 400);
       }
 
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS message_deletions (message_id TEXT NOT NULL, user_id TEXT NOT NULL, deleted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(message_id,user_id))").run();
       const { results } = await env.DB.prepare(
-        "SELECT m.*,COALESCE(u.display_name,'الإدارة') AS sender_name,COALESCE(u.username,'admin') AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? ORDER BY m.created_at DESC"
-      ).bind(cls).all();
+        "SELECT m.*,COALESCE(u.display_name,'الإدارة') AS sender_name,COALESCE(u.username,'admin') AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) ORDER BY m.created_at DESC"
+      ).bind(cls,who.sub).all();
 
       return json({ messages: results });
     }
@@ -1404,22 +1428,27 @@ async function handle(req, env) {
     if (who.role === "teacher" && !(await teacherHasClass(env, who, messageClass))) {
       return json({ error:"غير مسموح لهذا الفصل" },403);
     }
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS message_deletions (message_id TEXT NOT NULL, user_id TEXT NOT NULL, deleted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(message_id,user_id))").run();
     const { results } = await env.DB.prepare(
-      "SELECT m.*,u.display_name AS sender_name,u.username AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND (m.sender_id=? OR m.recipient_id=? OR m.recipient_id IS NULL) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id=m.sender_id AND b.blocked_id=?) OR (b.blocker_id=? AND b.blocked_id=m.sender_id)) ORDER BY m.created_at DESC"
-    ).bind(messageClass,who.sub,who.sub,who.sub,who.sub).all();
+      "SELECT m.*,u.display_name AS sender_name,u.username AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND (m.sender_id=? OR m.recipient_id=? OR m.recipient_id IS NULL) AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id=m.sender_id AND b.blocked_id=?) OR (b.blocker_id=? AND b.blocked_id=m.sender_id)) ORDER BY m.created_at DESC"
+    ).bind(messageClass,who.sub,who.sub,who.sub,who.sub,who.sub).all();
 
     return json({ messages: results });
   }
 
   const messageDelete = p.match(/^\/api\/messages\/([^/]+)$/);
   if (messageDelete && req.method === "DELETE") {
-    const message = await env.DB.prepare("SELECT id,sender_id FROM messages WHERE id=?").bind(messageDelete[1]).first();
+    const message = await env.DB.prepare("SELECT id,sender_id,recipient_id,class_id FROM messages WHERE id=?").bind(messageDelete[1]).first();
     if (!message) return json({ error: "الرسالة غير موجودة" }, 404);
-    if (who.role !== "admin" && message.sender_id !== who.sub) {
-      return json({ error: "يمكنك حذف الرسائل التي أرسلتها فقط" }, 403);
+    const ownsMessage = message.sender_id === who.sub ||
+      message.recipient_id === who.sub ||
+      (message.recipient_id === null && message.class_id === who.class_id && ["student","teacher"].includes(who.role));
+    if (!ownsMessage) {
+      return json({ error: "يمكنك إخفاء الرسائل التي تخصك فقط" }, 403);
     }
-    await env.DB.prepare("DELETE FROM messages WHERE id=?").bind(messageDelete[1]).run();
-    return json({ ok: true });
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS message_deletions (message_id TEXT NOT NULL, user_id TEXT NOT NULL, deleted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(message_id,user_id))").run();
+    await env.DB.prepare("INSERT OR IGNORE INTO message_deletions(message_id,user_id) VALUES(?,?)").bind(message.id,who.sub).run();
+    return json({ ok: true, hidden_for_you: true });
   }
 
   if (p === "/api/messages" && req.method === "POST") {
