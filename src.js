@@ -612,11 +612,11 @@ async function handle(req, env) {
 
     if (cls === "all") {
       q = await env.DB.prepare(
-        "SELECT * FROM announcements ORDER BY created_at DESC LIMIT 100"
+        "SELECT a.*,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id ORDER BY a.created_at DESC LIMIT 100"
       ).all();
     } else {
       q = await env.DB.prepare(
-        "SELECT * FROM announcements WHERE class_id=? OR class_id='all' ORDER BY created_at DESC LIMIT 100"
+        "SELECT a.*,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id WHERE a.class_id=? OR a.class_id='all' ORDER BY a.created_at DESC LIMIT 100"
       ).bind(cls).all();
     }
 
@@ -1300,6 +1300,62 @@ async function handle(req, env) {
   }
 
 
+  // الملف الشخصي للطالب
+
+  if (p === "/api/profile" && req.method === "GET") {
+    if (who.role !== "student") return json({ error: "غير مسموح" }, 403);
+    const profile = await env.DB.prepare(
+      "SELECT phone,age,birthday,preferred_subject,future_track,bio,updated_at FROM student_profiles WHERE user_id=?"
+    ).bind(who.sub).first();
+    return json({ profile: profile || { phone:"",age:"",birthday:"",preferred_subject:"",future_track:"",bio:"" } });
+  }
+
+  if (p === "/api/profile" && req.method === "POST") {
+    if (who.role !== "student") return json({ error: "غير مسموح" }, 403);
+    const b = await req.json();
+    await env.DB.prepare(
+      "INSERT INTO student_profiles(user_id,phone,age,birthday,preferred_subject,future_track,bio,updated_at) VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET phone=excluded.phone,age=excluded.age,birthday=excluded.birthday,preferred_subject=excluded.preferred_subject,future_track=excluded.future_track,bio=excluded.bio,updated_at=CURRENT_TIMESTAMP"
+    ).bind(who.sub,String(b.phone||"").slice(0,30),String(b.age||"").slice(0,10),String(b.birthday||"").slice(0,20),String(b.preferred_subject||"").slice(0,80),String(b.future_track||"").slice(0,80),String(b.bio||"").slice(0,1000)).run();
+    return json({ ok:true });
+  }
+
+  // البحث عن المستخدمين داخل الفصل
+
+  if (p === "/api/people" && req.method === "GET") {
+    if (!["student","teacher"].includes(who.role)) return json({ error:"غير مسموح" },403);
+    const term = String(u.searchParams.get("q")||"").trim().slice(0,40);
+    if (term.length < 2) return json({ users:[] });
+    const { results } = await env.DB.prepare(
+      "SELECT id,username,display_name,role,class_id FROM users WHERE enabled=1 AND id<>? AND class_id=? AND (username LIKE ? OR display_name LIKE ?) ORDER BY display_name LIMIT 20"
+    ).bind(who.sub,who.class_id,"%"+term+"%","%"+term+"%").all();
+    return json({ users:results });
+  }
+
+  // حظر المستخدمين
+
+  if (p === "/api/blocks" && req.method === "GET") {
+    const { results } = await env.DB.prepare(
+      "SELECT b.blocked_id,u.username,u.display_name FROM user_blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=?"
+    ).bind(who.sub).all();
+    return json({ blocks:results });
+  }
+
+  if (p === "/api/blocks" && req.method === "POST") {
+    const b = await req.json();
+    const target = String(b.user_id||"");
+    if (!target || target===who.sub) return json({ error:"مستخدم غير صالح" },400);
+    const user = await env.DB.prepare("SELECT id FROM users WHERE id=? AND enabled=1").bind(target).first();
+    if (!user) return json({ error:"المستخدم غير موجود" },404);
+    await env.DB.prepare("INSERT OR IGNORE INTO user_blocks(blocker_id,blocked_id) VALUES(?,?)").bind(who.sub,target).run();
+    return json({ ok:true });
+  }
+
+  const unblock = p.match(/^\\/api\\/blocks\\/([^/]+)$/);
+  if (unblock && req.method === "DELETE") {
+    await env.DB.prepare("DELETE FROM user_blocks WHERE blocker_id=? AND blocked_id=?").bind(who.sub,unblock[1]).run();
+    return json({ ok:true });
+  }
+
   // الرسائل
 
   if (p === "/api/messages" && req.method === "GET") {
@@ -1313,7 +1369,7 @@ async function handle(req, env) {
       }
 
       const { results } = await env.DB.prepare(
-        "SELECT * FROM messages WHERE class_id=? ORDER BY created_at DESC"
+        "SELECT m.*,COALESCE(u.display_name,'الإدارة') AS sender_name,COALESCE(u.username,'admin') AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? ORDER BY m.created_at DESC"
       ).bind(cls).all();
 
       return json({ messages: results });
@@ -1324,12 +1380,8 @@ async function handle(req, env) {
     }
 
     const { results } = await env.DB.prepare(
-      "SELECT * FROM messages WHERE class_id=? AND (sender_id=? OR recipient_id=? OR recipient_id IS NULL) ORDER BY created_at DESC"
-    ).bind(
-      who.class_id,
-      who.sub,
-      who.sub
-    ).all();
+      "SELECT m.*,u.display_name AS sender_name,u.username AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND (m.sender_id=? OR m.recipient_id=? OR m.recipient_id IS NULL) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=m.sender_id AND b.blocked_id=?) ORDER BY m.created_at DESC"
+    ).bind(who.class_id,who.sub,who.sub,who.sub).all();
 
     return json({ messages: results });
   }
@@ -1370,13 +1422,34 @@ async function handle(req, env) {
       return json({ error: "غير مسموح" }, 403);
     }
 
+    const recipientId = b.recipient_id ? String(b.recipient_id) : null;
+    const messageClass = String(b.class_id || who.class_id);
+    if (who.role === "teacher" && !(await teacherHasClass(env, who, messageClass))) {
+      return json({ error:"غير مسموح لهذا الفصل" },403);
+    }
+    if (who.role === "student" && messageClass !== who.class_id) {
+      return json({ error:"غير مسموح" },403);
+    }
+    if (recipientId) {
+      const recipient = await env.DB.prepare(
+        "SELECT id,class_id FROM users WHERE id=? AND enabled=1"
+      ).bind(recipientId).first();
+      if (!recipient || recipient.class_id !== messageClass) {
+        return json({ error:"المستلم غير موجود في هذا الفصل" },404);
+      }
+      const blocked = await env.DB.prepare(
+        "SELECT 1 AS blocked FROM user_blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)"
+      ).bind(recipientId,who.sub,who.sub,recipientId).first();
+      if (blocked) return json({ error:"لا يمكن إرسال الرسالة بسبب إعدادات الحظر" },403);
+    }
+
     await env.DB.prepare(
       "INSERT INTO messages(id,class_id,sender_id,recipient_id,body) VALUES(?,?,?,?,?)"
     ).bind(
       id(),
-      who.class_id,
+      messageClass,
       who.sub,
-      b.recipient_id || null,
+      recipientId,
       String(b.body).trim()
     ).run();
 
