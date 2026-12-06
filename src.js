@@ -141,6 +141,14 @@ async function auth(req, env) {
   return verify(token, env.JWT_SECRET || "");
 }
 
+async function teacherHasClass(env, who, classId) {
+  if (!who || who.role !== "teacher") return false;
+  const row = await env.DB.prepare(
+    "SELECT 1 AS ok FROM teacher_classes WHERE teacher_id=? AND class_id=?"
+  ).bind(who.sub, String(classId)).first();
+  return !!row;
+}
+
 
 // إعدادات Backblaze B2
 
@@ -454,10 +462,17 @@ async function handle(req, env) {
       }, 401);
     }
 
+    const teacherClasses = user.role === "teacher"
+      ? (await env.DB.prepare(
+          "SELECT class_id FROM teacher_classes WHERE teacher_id=? ORDER BY class_id"
+        ).bind(user.id).all()).results.map(x => x.class_id)
+      : [user.class_id];
+
     const token = await sign({
       sub: user.id,
       role: user.role,
       class_id: user.class_id,
+      classes: teacherClasses,
       name: user.display_name,
       subject: user.subject || "",
       exp: Date.now() / 1000 + 86400
@@ -469,6 +484,7 @@ async function handle(req, env) {
       name: user.display_name,
       class_id: user.class_id,
       subject: user.subject || "",
+      classes: teacherClasses,
       account: {
         id: user.id,
         username: user.username,
@@ -498,7 +514,7 @@ async function handle(req, env) {
     }
 
     const { results } = await env.DB.prepare(
-      "SELECT id,username,display_name,role,class_id,subject,enabled,created_at FROM users ORDER BY class_id,role,display_name"
+      "SELECT u.id,u.username,u.display_name,u.role,u.class_id,u.subject,u.enabled,u.created_at,p.phone,p.age,p.birthday,p.preferred_subject,p.future_track,p.bio,(SELECT GROUP_CONCAT(tc.class_id, ',') FROM teacher_classes tc WHERE tc.teacher_id=u.id) AS teacher_classes FROM users u LEFT JOIN student_profiles p ON p.user_id=u.id ORDER BY u.class_id,u.role,u.display_name"
     ).all();
 
     return json({ users: results });
@@ -526,10 +542,11 @@ async function handle(req, env) {
     const { hash, salt } = await hashPassword(b.password);
 
     try {
+      const newUserId = id();
       await env.DB.prepare(
         "INSERT INTO users(id,username,display_name,password_hash,role,class_id,subject) VALUES(?,?,?,?,?,?,?)"
       ).bind(
-        id(),
+        newUserId,
         String(b.username).trim(),
         String(b.display_name).trim(),
         salt + ":" + hash,
@@ -538,7 +555,19 @@ async function handle(req, env) {
         String(b.subject || "")
       ).run();
 
-      return json({ ok: true });
+      if (b.role === "teacher") {
+        const classes = Array.isArray(b.class_ids)
+          ? [...new Set(b.class_ids.map(String).filter(x => ["11","12","13"].includes(x)))]
+          : [String(b.class_id)];
+        if (!classes.includes(String(b.class_id))) classes.unshift(String(b.class_id));
+        for (const cls of classes) {
+          await env.DB.prepare(
+            "INSERT OR IGNORE INTO teacher_classes(teacher_id,class_id) VALUES(?,?)"
+          ).bind(newUserId, cls).run();
+        }
+      }
+
+      return json({ ok: true, id: newUserId });
     } catch {
       return json({
         error: "اسم المستخدم موجود بالفعل"
