@@ -678,6 +678,7 @@ async function handle(req, env) {
       return json({ error: "غير مسموح" }, 403);
     }
 
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
     let q;
 
     if (cls === "all") {
@@ -710,6 +711,13 @@ async function handle(req, env) {
       return json({ error: "أكمل الإعلان واختر نطاقًا مسموحًا" }, 400);
     }
 
+    let pendingImage = null;
+    if (b.image_id) {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+      pendingImage = await env.DB.prepare("SELECT id FROM announcement_images WHERE id=? AND owner_id=? AND announcement_id IS NULL").bind(String(b.image_id),who.sub).first();
+      if (!pendingImage) return json({error:"صورة الإعلان غير صالحة أو لا تخص حسابك"},403);
+    }
+
     const announcementId = id();
     await env.DB.prepare(
       "INSERT INTO announcements(id,class_id,title,body) VALUES(?,?,?,?)"
@@ -724,11 +732,8 @@ async function handle(req, env) {
       "INSERT OR REPLACE INTO announcement_authors(announcement_id,sender_id,sender_role) VALUES(?,?,?)"
     ).bind(announcementId, who.sub, who.role).run();
 
-    if (b.image_id) {
-      await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
-      const image = await env.DB.prepare("SELECT id FROM announcement_images WHERE id=? AND owner_id=? AND announcement_id IS NULL").bind(String(b.image_id),who.sub).first();
-      if (!image) return json({error:"صورة الإعلان غير صالحة أو لا تخص حسابك"},403);
-      await env.DB.prepare("UPDATE announcement_images SET announcement_id=? WHERE id=? AND owner_id=?").bind(announcementId,image.id,who.sub).run();
+    if (pendingImage) {
+      await env.DB.prepare("UPDATE announcement_images SET announcement_id=? WHERE id=? AND owner_id=?").bind(announcementId,pendingImage.id,who.sub).run();
     }
 
     return json({ ok: true, id: announcementId });
@@ -1512,7 +1517,7 @@ async function handle(req, env) {
     if (!message) return json({ error: "الرسالة غير موجودة" }, 404);
     const ownsMessage = message.sender_id === who.sub ||
       message.recipient_id === who.sub ||
-      (message.recipient_id === null && message.class_id === who.class_id && ["student","teacher"].includes(who.role));
+      (message.recipient_id === null && ["student","teacher"].includes(who.role) && (message.class_id === who.class_id || (who.role === "teacher" && await teacherHasClass(env,who,message.class_id))));
     if (!ownsMessage) {
       return json({ error: "يمكنك إخفاء الرسائل التي تخصك فقط" }, 403);
     }
