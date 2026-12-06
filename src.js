@@ -742,7 +742,8 @@ async function handle(req, env) {
   const announcementDelete = p.match(/^\/api\/announcements\/([^/]+)$/);
   if (announcementDelete && req.method === "DELETE") {
     const announcement = await env.DB.prepare("SELECT sender_id FROM announcement_authors WHERE announcement_id=?").bind(announcementDelete[1]).first();
-    if (!announcement || announcement.sender_id !== who.sub) {
+    if (!announcement) return json({ error: "الإعلان غير موجود" }, 404);
+    if (who.role !== "admin" && announcement.sender_id !== who.sub) {
       return json({ error: "يمكنك حذف إعلاناتك فقط" }, 403);
     }
     await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
@@ -1509,6 +1510,15 @@ async function handle(req, env) {
     ).bind(messageClass,who.sub,who.sub,who.sub,who.sub,who.sub).all();
 
     return json({ messages: results });
+  }
+
+  if (p === "/api/messages/clear" && req.method === "DELETE") {
+    if (who.role !== "admin") return json({ error: "هذه الصلاحية لقائد المنظومة فقط" }, 403);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS message_deletions (message_id TEXT NOT NULL, user_id TEXT NOT NULL, deleted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(message_id,user_id))").run();
+    const count = await env.DB.prepare("SELECT COUNT(*) AS total FROM messages").first();
+    await env.DB.prepare("DELETE FROM message_deletions").run();
+    const deleted = await env.DB.prepare("DELETE FROM messages").run();
+    return json({ ok: true, deleted: deleted.meta?.changes ?? count?.total ?? 0, scope: "all_users" });
   }
 
   const messageDelete = p.match(/^\/api\/messages\/([^/]+)$/);
