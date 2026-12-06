@@ -665,7 +665,9 @@ async function handle(req, env) {
     const requestedClass = String(u.searchParams.get("class_id") || "");
     const cls = who.role === "admin"
       ? (requestedClass || "all")
-      : (requestedClass === "all" ? "all" : who.class_id);
+      : (who.role === "teacher"
+          ? (requestedClass || who.class_id)
+          : who.class_id);
 
     if (who.role === "teacher" && cls !== "all" && !(await teacherHasClass(env, who, cls))) {
       return json({ error: "غير مسموح لهذا الفصل" }, 403);
@@ -741,14 +743,17 @@ async function handle(req, env) {
 
   const announcementId = p.startsWith("/api/announcements/") ? p.slice("/api/announcements/".length) : "";
   if (announcementId && !announcementId.includes("/") && req.method === "DELETE") {
+    const idToDelete = decodeURIComponent(announcementId);
     const announcement = await env.DB.prepare(
-      "SELECT a.id, aa.sender_id FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id WHERE a.id=? LIMIT 1"
-    ).bind(decodeURIComponent(announcementId)).first();
+      "SELECT id FROM announcements WHERE id=?"
+    ).bind(idToDelete).first();
     if (!announcement) return json({ error: "الإعلان غير موجود" }, 404);
-    if (who.role !== "admin" && (!announcement.sender_id || announcement.sender_id !== who.sub)) {
-      return json({ error: "يمكنك حذف إعلاناتك فقط" }, 403);
+    if (who.role !== "admin") {
+      const ownAnnouncement = await env.DB.prepare(
+        "SELECT 1 AS ok FROM announcement_authors WHERE announcement_id=? AND sender_id=? LIMIT 1"
+      ).bind(idToDelete, who.sub).first();
+      if (!ownAnnouncement) return json({ error: "يمكنك حذف إعلاناتك فقط" }, 403);
     }
-    const idToDelete = announcement.id;
     await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
     const images = await env.DB.prepare("SELECT object_key FROM announcement_images WHERE announcement_id=?").bind(idToDelete).all();
     if (b2Ready(env)) {
