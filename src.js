@@ -621,6 +621,44 @@ async function handle(req, env) {
   }
 
 
+  // صور الإعلانات
+
+  const announcementImageRoute = p.match(/^\/api\/announcements\/([^/]+)\/image$/);
+  if (announcementImageRoute && req.method === "GET") {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+    const row = await env.DB.prepare("SELECT ai.object_key,ai.mime,a.class_id FROM announcement_images ai JOIN announcements a ON a.id=ai.announcement_id WHERE a.id=?").bind(announcementImageRoute[1]).first();
+    if (!row) return json({ error: "الصورة غير موجودة" }, 404);
+    const allowed = row.class_id === "all" || row.class_id === who.class_id || who.role === "admin" || (who.role === "teacher" && await teacherHasClass(env,who,row.class_id));
+    if (!allowed) return json({ error: "غير مسموح" }, 403);
+    await needB2(env);
+    const image = await s3(env,"GET",row.object_key);
+    if (!image.ok) return json({ error: "تعذر تحميل صورة الإعلان" }, 502);
+    return new Response(image.body,{status:200,headers:{...cors,"Content-Type":row.mime,"Cache-Control":"private, max-age=600"}});
+  }
+
+  if (p === "/api/announcements/image" && req.method === "POST") {
+    if (!["admin","teacher","student"].includes(who.role)) return json({error:"غير مسموح"},403);
+    await needB2(env);
+    const mime = String(req.headers.get("Content-Type") || "").split(";")[0].toLowerCase();
+    const ext = mime === "image/jpeg" ? "jpg" : mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "";
+    if (!ext) return json({error:"الصورة يجب أن تكون JPG أو PNG أو WEBP"},400);
+    const body = await req.arrayBuffer();
+    if (!body.byteLength || body.byteLength > 5*1024*1024) return json({error:"حجم الصورة يجب ألا يتجاوز 5 ميجابايت"},400);
+    const bytes = new Uint8Array(body);
+    const valid = mime === "image/jpeg"
+      ? bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+      : mime === "image/png"
+        ? bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+        : bytes.length >= 12 && String.fromCharCode(...bytes.slice(0,4)) === "RIFF" && String.fromCharCode(...bytes.slice(8,12)) === "WEBP";
+    if (!valid) return json({error:"محتوى الصورة غير صالح"},400);
+    const imageId=id(), objectKey="announcements/"+imageId+"."+ext;
+    const stored=await s3(env,"PUT",objectKey,new URLSearchParams(),body,mime);
+    if (!stored.ok) return json({error:"فشل رفع الصورة إلى التخزين"},502);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+    await env.DB.prepare("INSERT INTO announcement_images(id,announcement_id,object_key,mime,size,owner_id) VALUES(?,NULL,?,?,?,?)").bind(imageId,objectKey,mime,body.byteLength,who.sub).run();
+    return json({ok:true,image_id:imageId});
+  }
+
   // الإعلانات
 
   if (p === "/api/announcements" && req.method === "GET") {
@@ -644,15 +682,15 @@ async function handle(req, env) {
 
     if (cls === "all") {
       q = await env.DB.prepare(
-        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id ORDER BY a.created_at DESC LIMIT 100"
+        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role,ai.id AS image_id FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id LEFT JOIN announcement_images ai ON ai.announcement_id=a.id ORDER BY a.created_at DESC LIMIT 100"
       ).all();
     } else {
       q = await env.DB.prepare(
-        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id WHERE a.class_id=? OR a.class_id='all' ORDER BY a.created_at DESC LIMIT 100"
+        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role,ai.id AS image_id FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id LEFT JOIN announcement_images ai ON ai.announcement_id=a.id WHERE a.class_id=? OR a.class_id='all' ORDER BY a.created_at DESC LIMIT 100"
       ).bind(cls).all();
     }
 
-    return json({ announcements: q.results });
+    return json({ announcements: q.results.map(a => ({...a,image_url:a.image_id ? `/api/announcements/${a.id}/image` : null})) });
   }
 
   if (p === "/api/announcements" && req.method === "POST") {
@@ -665,7 +703,7 @@ async function handle(req, env) {
     const hasText = String(b.title || "").trim() || String(b.body || "").trim();
     if (
       !["11", "12", "13", "all"].includes(cls) ||
-      !hasText ||
+      (!hasText && !String(b.image_id || "").trim()) ||
       (who.role === "student" && cls !== "all") ||
       (who.role === "teacher" && cls !== "all" && !(await teacherHasClass(env, who, cls)))
     ) {
@@ -686,6 +724,13 @@ async function handle(req, env) {
       "INSERT OR REPLACE INTO announcement_authors(announcement_id,sender_id,sender_role) VALUES(?,?,?)"
     ).bind(announcementId, who.sub, who.role).run();
 
+    if (b.image_id) {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+      const image = await env.DB.prepare("SELECT id FROM announcement_images WHERE id=? AND owner_id=? AND announcement_id IS NULL").bind(String(b.image_id),who.sub).first();
+      if (!image) return json({error:"صورة الإعلان غير صالحة أو لا تخص حسابك"},403);
+      await env.DB.prepare("UPDATE announcement_images SET announcement_id=? WHERE id=? AND owner_id=?").bind(announcementId,image.id,who.sub).run();
+    }
+
     return json({ ok: true, id: announcementId });
   }
 
@@ -695,6 +740,10 @@ async function handle(req, env) {
     if (!announcement || announcement.sender_id !== who.sub) {
       return json({ error: "يمكنك حذف إعلاناتك فقط" }, 403);
     }
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+    const image = await env.DB.prepare("SELECT object_key FROM announcement_images WHERE announcement_id=?").bind(announcementDelete[1]).first();
+    if (image && b2Ready(env)) { try { await s3(env,"DELETE",image.object_key); } catch {} }
+    await env.DB.prepare("DELETE FROM announcement_images WHERE announcement_id=?").bind(announcementDelete[1]).run();
     const result = await env.DB.prepare(
       "DELETE FROM announcements WHERE id=?"
     ).bind(announcementDelete[1]).run();
