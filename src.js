@@ -593,7 +593,13 @@ async function handle(req, env) {
   if (p === "/api/announcements" && req.method === "GET") {
     const cls = who.role === "admin"
       ? String(u.searchParams.get("class_id") || "all")
-      : who.class_id;
+      : (who.role === "teacher" && u.searchParams.get("class_id")
+          ? String(u.searchParams.get("class_id"))
+          : who.class_id);
+
+    if (who.role === "teacher" && cls !== "all" && !(await teacherHasClass(env, who, cls))) {
+      return json({ error: "غير مسموح لهذا الفصل" }, 403);
+    }
 
     if (
       who.role !== "admin" &&
@@ -618,7 +624,7 @@ async function handle(req, env) {
   }
 
   if (p === "/api/announcements" && req.method === "POST") {
-    if (who.role !== "admin") {
+    if (!["admin", "teacher"].includes(who.role)) {
       return json({ error: "غير مسموح" }, 403);
     }
 
@@ -628,21 +634,27 @@ async function handle(req, env) {
     if (
       !["11", "12", "13", "all"].includes(cls) ||
       !String(b.title || "").trim() ||
-      !String(b.body || "").trim()
+      !String(b.body || "").trim() ||
+      (who.role === "teacher" && (cls === "all" || !(await teacherHasClass(env, who, cls))))
     ) {
-      return json({ error: "أكمل بيانات الإعلان" }, 400);
+      return json({ error: "أكمل بيانات الإعلان أو اختر فصلًا مسموحًا" }, 400);
     }
 
+    const announcementId = id();
     await env.DB.prepare(
       "INSERT INTO announcements(id,class_id,title,body) VALUES(?,?,?,?)"
     ).bind(
-      id(),
+      announcementId,
       cls,
       String(b.title).trim(),
       String(b.body).trim()
     ).run();
 
-    return json({ ok: true });
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO announcement_authors(announcement_id,sender_id,sender_role) VALUES(?,?,?)"
+    ).bind(announcementId, who.sub, who.role).run();
+
+    return json({ ok: true, id: announcementId });
   }
 
   const announcementDelete = p.match(/^\/api\/announcements\/([^/]+)$/);
@@ -1114,10 +1126,15 @@ async function handle(req, env) {
   if (p === "/api/exams" && req.method === "GET") {
     const cls = who.role === "admin"
       ? String(u.searchParams.get("class_id") || "")
-      : who.class_id;
+      : (who.role === "teacher" && u.searchParams.get("class_id")
+          ? String(u.searchParams.get("class_id"))
+          : who.class_id);
 
     if (!["11", "12", "13"].includes(cls)) {
       return json({ error: "حدد الفصل" }, 400);
+    }
+    if (who.role === "teacher" && !(await teacherHasClass(env, who, cls))) {
+      return json({ error: "غير مسموح لهذا الفصل" }, 403);
     }
 
     const { results } = await env.DB.prepare(
@@ -1150,13 +1167,18 @@ async function handle(req, env) {
       }, 400);
     }
 
+    const examClass = String(b.class_id || who.class_id);
+    if (!(await teacherHasClass(env, who, examClass))) {
+      return json({ error: "غير مسموح بإنشاء امتحان لهذا الفصل" }, 403);
+    }
+
     const exam = id();
 
     await env.DB.prepare(
       "INSERT INTO exams(id,class_id,subject,title,teacher_id,questions_json) VALUES(?,?,?,?,?,?)"
     ).bind(
       exam,
-      who.class_id,
+      examClass,
       who.subject || "",
       String(b.title).trim(),
       who.sub,
@@ -1205,10 +1227,26 @@ async function handle(req, env) {
       }
     });
 
+    const attemptId = id();
+    try {
+      await env.DB.prepare(
+        "INSERT INTO exam_attempts(id,exam_id,student_id,answers_json,score,total) VALUES(?,?,?,?,?,?)"
+      ).bind(
+        attemptId,
+        examId,
+        who.sub,
+        JSON.stringify(answers),
+        score,
+        qs.length
+      ).run();
+    } catch {
+      return json({ error: "لقد أديت هذا الامتحان من قبل، ولا يمكن إعادته" }, 409);
+    }
+
     await env.DB.prepare(
       "INSERT INTO results(id,exam_id,student_id,score,total,answers_json) VALUES(?,?,?,?,?,?)"
     ).bind(
-      id(),
+      attemptId,
       examId,
       who.sub,
       score,
