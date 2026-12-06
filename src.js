@@ -61,7 +61,7 @@ async function hashPassword(pw, saltHex) {
     {
       name: "PBKDF2",
       salt,
-      iterations: 120000,
+      iterations: 100000,
       hash: "SHA-256"
     },
     key,
