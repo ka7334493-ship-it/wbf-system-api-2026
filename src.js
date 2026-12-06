@@ -706,7 +706,7 @@ async function handle(req, env) {
   // بدء رفع الملف
 
   if (p === "/api/files/init" && req.method === "POST") {
-    if (who.role !== "admin") {
+    if (!["admin", "teacher"].includes(who.role)) {
       return json({ error: "غير مسموح" }, 403);
     }
 
@@ -721,7 +721,8 @@ async function handle(req, env) {
 
     if (
       !["11", "12", "13", "all"].includes(cls) ||
-      
+      (who.role === "teacher" && (cls === "all" || !(await teacherHasClass(env, who, cls)))) ||
+      (who.role === "teacher" && who.subject && String(b.subject || "").trim() !== String(who.subject).trim()) ||
       !String(b.subject || "").trim() ||
       !String(b.title || "").trim() ||
       !Number.isSafeInteger(size) ||
@@ -778,6 +779,9 @@ async function handle(req, env) {
       "application/pdf"
     ).run();
 
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS upload_authors (upload_id TEXT PRIMARY KEY, uploader_id TEXT NOT NULL, uploader_role TEXT NOT NULL)").run();
+    await env.DB.prepare("INSERT OR REPLACE INTO upload_authors(upload_id,uploader_id,uploader_role) VALUES(?,?,?)").bind(uploadId,who.sub,who.role).run();
+
     if (cls === "all") {
       for (const target of targets) {
         await env.DB.prepare(
@@ -796,7 +800,7 @@ async function handle(req, env) {
   // رفع جزء من الملف
 
   if (p === "/api/files/part" && req.method === "PUT") {
-    if (who.role !== "admin") {
+    if (!["admin", "teacher"].includes(who.role)) {
       return json({ error: "غير مسموح" }, 403);
     }
 
@@ -827,6 +831,14 @@ async function handle(req, env) {
       return json({
         error: "عملية الرفع غير موجودة"
       }, 404);
+    }
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS upload_authors (upload_id TEXT PRIMARY KEY, uploader_id TEXT NOT NULL, uploader_role TEXT NOT NULL)").run();
+    const uploadOwner = await env.DB.prepare("SELECT uploader_id FROM upload_authors WHERE upload_id=?").bind(uploadId).first();
+    if ((uploadOwner && uploadOwner.uploader_id !== who.sub) || (!uploadOwner && who.role !== "admin")) {
+      return json({ error: "لا يمكنك استكمال عملية رفع لا تخص حسابك" }, 403);
+    }
+    if (who.role === "teacher" && !(await teacherHasClass(env, who, up.class_id))) {
+      return json({ error: "لم تعد تملك صلاحية هذا الفصل" }, 403);
     }
 
     const body = await req.arrayBuffer();
@@ -875,7 +887,7 @@ async function handle(req, env) {
   // إنهاء رفع الملف
 
   if (p === "/api/files/complete" && req.method === "POST") {
-    if (who.role !== "admin") {
+    if (!["admin", "teacher"].includes(who.role)) {
       return json({ error: "غير مسموح" }, 403);
     }
 
@@ -891,6 +903,14 @@ async function handle(req, env) {
       return json({
         error: "عملية الرفع غير موجودة"
       }, 404);
+    }
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS upload_authors (upload_id TEXT PRIMARY KEY, uploader_id TEXT NOT NULL, uploader_role TEXT NOT NULL)").run();
+    const uploadOwner = await env.DB.prepare("SELECT uploader_id FROM upload_authors WHERE upload_id=?").bind(up.id).first();
+    if ((uploadOwner && uploadOwner.uploader_id !== who.sub) || (!uploadOwner && who.role !== "admin")) {
+      return json({ error: "لا يمكنك اعتماد عملية رفع لا تخص حسابك" }, 403);
+    }
+    if (who.role === "teacher" && !(await teacherHasClass(env, who, up.class_id))) {
+      return json({ error: "لم تعد تملك صلاحية هذا الفصل" }, 403);
     }
 
     const expected = Math.ceil(up.size / PART_SIZE);
@@ -961,6 +981,7 @@ async function handle(req, env) {
     await env.DB.prepare(
       "DELETE FROM uploads WHERE id=?"
     ).bind(up.id).run();
+    await env.DB.prepare("DELETE FROM upload_authors WHERE upload_id=?").bind(up.id).run();
 
     return json({
       ok: true,
