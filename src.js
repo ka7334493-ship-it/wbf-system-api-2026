@@ -683,11 +683,11 @@ async function handle(req, env) {
 
     if (cls === "all") {
       q = await env.DB.prepare(
-        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role,ai.id AS image_id FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id LEFT JOIN announcement_images ai ON ai.announcement_id=a.id ORDER BY a.created_at DESC LIMIT 100"
+        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role,ai.id AS image_id FROM announcements a LEFT JOIN (SELECT announcement_id,MAX(sender_id) AS sender_id,MAX(sender_role) AS sender_role FROM announcement_authors GROUP BY announcement_id) aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id LEFT JOIN (SELECT announcement_id,MIN(id) AS id FROM announcement_images GROUP BY announcement_id) ai ON ai.announcement_id=a.id ORDER BY a.created_at DESC LIMIT 100"
       ).all();
     } else {
       q = await env.DB.prepare(
-        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role,ai.id AS image_id FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id LEFT JOIN announcement_images ai ON ai.announcement_id=a.id WHERE a.class_id=? OR a.class_id='all' ORDER BY a.created_at DESC LIMIT 100"
+        "SELECT a.*,aa.sender_id AS sender_id,u.display_name AS sender_name,u.username AS sender_username,aa.sender_role,ai.id AS image_id FROM announcements a LEFT JOIN (SELECT announcement_id,MAX(sender_id) AS sender_id,MAX(sender_role) AS sender_role FROM announcement_authors GROUP BY announcement_id) aa ON aa.announcement_id=a.id LEFT JOIN users u ON u.id=aa.sender_id LEFT JOIN (SELECT announcement_id,MIN(id) AS id FROM announcement_images GROUP BY announcement_id) ai ON ai.announcement_id=a.id WHERE a.class_id=? OR a.class_id='all' ORDER BY a.created_at DESC LIMIT 100"
       ).bind(cls).all();
     }
 
@@ -739,22 +739,28 @@ async function handle(req, env) {
     return json({ ok: true, id: announcementId });
   }
 
-  const announcementDelete = p.match(/^\/api\/announcements\/([^/]+)$/);
-  if (announcementDelete && req.method === "DELETE") {
-    const announcement = await env.DB.prepare("SELECT sender_id FROM announcement_authors WHERE announcement_id=?").bind(announcementDelete[1]).first();
+  const announcementId = p.startsWith("/api/announcements/") ? p.slice("/api/announcements/".length) : "";
+  if (announcementId && !announcementId.includes("/") && req.method === "DELETE") {
+    const announcement = await env.DB.prepare(
+      "SELECT a.id, aa.sender_id FROM announcements a LEFT JOIN announcement_authors aa ON aa.announcement_id=a.id WHERE a.id=? LIMIT 1"
+    ).bind(decodeURIComponent(announcementId)).first();
     if (!announcement) return json({ error: "الإعلان غير موجود" }, 404);
-    if (who.role !== "admin" && announcement.sender_id !== who.sub) {
+    if (who.role !== "admin" && (!announcement.sender_id || announcement.sender_id !== who.sub)) {
       return json({ error: "يمكنك حذف إعلاناتك فقط" }, 403);
     }
+    const idToDelete = announcement.id;
     await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
-    const image = await env.DB.prepare("SELECT object_key FROM announcement_images WHERE announcement_id=?").bind(announcementDelete[1]).first();
-    if (image && b2Ready(env)) { try { await s3(env,"DELETE",image.object_key); } catch {} }
-    await env.DB.prepare("DELETE FROM announcement_images WHERE announcement_id=?").bind(announcementDelete[1]).run();
-    const result = await env.DB.prepare(
-      "DELETE FROM announcements WHERE id=?"
-    ).bind(announcementDelete[1]).run();
-    await env.DB.prepare("DELETE FROM announcement_authors WHERE announcement_id=?").bind(announcementDelete[1]).run();
-    return json({ ok: true, changes: result.meta?.changes || 0 });
+    const images = await env.DB.prepare("SELECT object_key FROM announcement_images WHERE announcement_id=?").bind(idToDelete).all();
+    if (b2Ready(env)) {
+      for (const image of (images.results || [])) {
+        try { await s3(env, "DELETE", image.object_key); } catch {}
+      }
+    }
+    await env.DB.prepare("DELETE FROM announcement_images WHERE announcement_id=?").bind(idToDelete).run();
+    await env.DB.prepare("DELETE FROM announcement_authors WHERE announcement_id=?").bind(idToDelete).run();
+    const result = await env.DB.prepare("DELETE FROM announcements WHERE id=?").bind(idToDelete).run();
+    if (!(result.meta?.changes || 0)) return json({ error: "تعذر حذف الإعلان؛ لم يتم العثور على السجل" }, 404);
+    return json({ ok: true, changes: result.meta.changes });
   }
 
 
