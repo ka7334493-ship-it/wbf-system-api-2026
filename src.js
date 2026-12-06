@@ -944,7 +944,8 @@ async function handle(req, env) {
 
     if (
       who.role !== "admin" &&
-      cls !== who.class_id
+      cls !== who.class_id &&
+      !(who.role === "teacher" && await teacherHasClass(env,who,cls))
     ) {
       return json({ error: "غير مسموح" }, 403);
     }
@@ -1007,7 +1008,8 @@ async function handle(req, env) {
     }
     if (
       !f ||
-      (who.role !== "admin" && f.class_id !== who.class_id && !assigned)
+      (who.role !== "admin" && f.class_id !== who.class_id && !assigned &&
+        !(who.role === "teacher" && await teacherHasClass(env,who,f.class_id)))
     ) {
       return json({ error: "الملف غير موجود" }, 404);
     }
@@ -1324,10 +1326,16 @@ async function handle(req, env) {
   if (p === "/api/people" && req.method === "GET") {
     if (!["student","teacher"].includes(who.role)) return json({ error:"غير مسموح" },403);
     const term = String(u.searchParams.get("q")||"").trim().slice(0,40);
+    const peopleClass = who.role === "teacher" && u.searchParams.get("class_id")
+      ? String(u.searchParams.get("class_id"))
+      : who.class_id;
+    if (who.role === "teacher" && !(await teacherHasClass(env,who,peopleClass))) {
+      return json({ error:"غير مسموح لهذا الفصل" },403);
+    }
     if (term.length < 2) return json({ users:[] });
     const { results } = await env.DB.prepare(
       "SELECT id,username,display_name,role,class_id FROM users WHERE enabled=1 AND id<>? AND class_id=? AND (username LIKE ? OR display_name LIKE ?) ORDER BY display_name LIMIT 20"
-    ).bind(who.sub,who.class_id,"%"+term+"%","%"+term+"%").all();
+    ).bind(who.sub,peopleClass,"%"+term+"%","%"+term+"%").all();
     return json({ users:results });
   }
 
