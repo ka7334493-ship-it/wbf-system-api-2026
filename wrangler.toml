@@ -1,0 +1,8 @@
+name = "wbf-system-api-2026"
+main = "src.js"
+compatibility_date = "2026-12-06"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wbf-database"
+database_id = "498ce771-165c-44bc-aac3-7d35e47d40f8"

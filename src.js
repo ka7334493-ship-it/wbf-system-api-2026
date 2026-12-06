@@ -1,0 +1,1336 @@
+
+const cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Upload-Id,X-Part-Number",
+  "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+  "Access-Control-Expose-Headers": "Content-Disposition,ETag"
+};
+
+const json = (obj, status = 200) =>
+  new Response(JSON.stringify(obj), {
+    status,
+    headers: { ...cors, "Content-Type": "application/json; charset=utf-8" }
+  });
+
+const enc = s => new TextEncoder().encode(String(s));
+
+const hex = b =>
+  Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, "0")).join("");
+
+const b64u = b =>
+  btoa(String.fromCharCode(...new Uint8Array(b)))
+    .replaceAll("=", "")
+    .replaceAll("+", "-")
+    .replaceAll("/", "_");
+
+const unb64u = s => {
+  let v = String(s).replaceAll("-", "+").replaceAll("_", "/");
+  v += "=".repeat((4 - v.length % 4) % 4);
+  return Uint8Array.from(atob(v), c => c.charCodeAt(0));
+};
+
+const id = () => crypto.randomUUID();
+
+async function sha256(data) {
+  return hex(await crypto.subtle.digest("SHA-256", data));
+}
+
+async function hmac(key, data) {
+  return new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, enc(data))
+  );
+}
+
+async function hashPassword(pw, saltHex) {
+  const salt = saltHex
+    ? Uint8Array.from(
+        saltHex.match(/.{1,2}/g),
+        x => parseInt(x, 16)
+      )
+    : crypto.getRandomValues(new Uint8Array(16));
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc(pw),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt,
+      iterations: 120000,
+      hash: "SHA-256"
+    },
+    key,
+    256
+  );
+
+  return {
+    hash: b64u(bits),
+    salt: Array.from(
+      salt,
+      x => x.toString(16).padStart(2, "0")
+    ).join("")
+  };
+}
+
+async function sign(payload, secret) {
+  const head = b64u(
+    enc(JSON.stringify({ alg: "HS256", typ: "JWT" }))
+  );
+
+  const body = b64u(enc(JSON.stringify(payload)));
+  const data = head + "." + body;
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  return data + "." + b64u(
+    await crypto.subtle.sign("HMAC", key, enc(data))
+  );
+}
+
+async function verify(token, secret) {
+  try {
+    const [h, p, s] = token.split(".");
+    if (!h || !p || !s) return null;
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      enc(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      unb64u(s),
+      enc(h + "." + p)
+    );
+
+    if (!valid) return null;
+
+    const value = JSON.parse(
+      new TextDecoder().decode(unb64u(p))
+    );
+
+    if (!value.exp || value.exp < Date.now() / 1000) {
+      return null;
+    }
+
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+async function auth(req, env) {
+  const token = (req.headers.get("Authorization") || "")
+    .replace(/^Bearer\s+/i, "");
+
+  return verify(token, env.JWT_SECRET || "");
+}
+
+
+// إعدادات Backblaze B2
+
+const PART_SIZE = 8 * 1024 * 1024;
+const MAX_FILE = 500 * 1024 * 1024;
+
+const B2_REGION = "eu-central-003";
+const B2_ENDPOINT = "https://s3.eu-central-003.backblazeb2.com";
+const B2_BUCKET = "wbf-files";
+
+const b2Ready = env =>
+  !!(env.B2_KEY_ID && env.B2_APPLICATION_KEY);
+
+
+function encPath(value) {
+  return String(value)
+    .split("/")
+    .map(x =>
+      encodeURIComponent(x).replace(
+        /[!'()*]/g,
+        c => "%" + c.charCodeAt(0).toString(16).toUpperCase()
+      )
+    )
+    .join("/");
+}
+
+function encQuery(params) {
+  return [...params.entries()]
+    .map(([k, v]) => [
+      encodeURIComponent(k),
+      encodeURIComponent(v)
+    ])
+    .sort((a, b) =>
+      a[0] < b[0] ? -1 :
+      a[0] > b[0] ? 1 :
+      a[1] < b[1] ? -1 :
+      a[1] > b[1] ? 1 : 0
+    )
+    .map(x => x[0] + "=" + x[1])
+    .join("&");
+}
+
+async function s3(env, method, key, query = new URLSearchParams(), body = null, contentType = "") {
+  const host = new URL(B2_ENDPOINT).host;
+
+  const uri =
+    "/" + encPath(B2_BUCKET) + "/" + encPath(key);
+
+  const qs = encQuery(query);
+
+  const url =
+    B2_ENDPOINT + uri + (qs ? "?" + qs : "");
+
+  const now = new Date()
+    .toISOString()
+    .replace(/[:-]|\.\d{3}/g, "");
+
+  const date = now.slice(0, 8);
+
+  const payloadHash = await sha256(
+    body === null ? new Uint8Array() : body
+  );
+
+  const headers = {
+    host,
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": now
+  };
+
+  if (contentType) {
+    headers["content-type"] = contentType;
+  }
+
+  const names = Object.keys(headers).sort();
+
+  const canonicalHeaders = names
+    .map(n => n + ":" + String(headers[n]).trim() + "\n")
+    .join("");
+
+  const signedHeaders = names.join(";");
+
+  const canonicalRequest = [
+    method,
+    uri,
+    qs,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash
+  ].join("\n");
+
+  const scope =
+    date + "/" + B2_REGION + "/s3/aws4_request";
+
+  const toSign = [
+    "AWS4-HMAC-SHA256",
+    now,
+    scope,
+    await sha256(enc(canonicalRequest))
+  ].join("\n");
+
+  const algorithm = {
+    name: "HMAC",
+    hash: "SHA-256"
+  };
+
+  const keyDate = await crypto.subtle.importKey(
+    "raw",
+    enc("AWS4" + env.B2_APPLICATION_KEY),
+    algorithm,
+    false,
+    ["sign"]
+  );
+
+  const kDate = await hmac(keyDate, date);
+
+  const keyRegion = await crypto.subtle.importKey(
+    "raw",
+    kDate,
+    algorithm,
+    false,
+    ["sign"]
+  );
+
+  const kRegion = await hmac(keyRegion, B2_REGION);
+
+  const keyService = await crypto.subtle.importKey(
+    "raw",
+    kRegion,
+    algorithm,
+    false,
+    ["sign"]
+  );
+
+  const kService = await hmac(keyService, "s3");
+
+  const keySigning = await crypto.subtle.importKey(
+    "raw",
+    kService,
+    algorithm,
+    false,
+    ["sign"]
+  );
+
+  const kSigning = await hmac(keySigning, "aws4_request");
+
+  const finalKey = await crypto.subtle.importKey(
+    "raw",
+    kSigning,
+    algorithm,
+    false,
+    ["sign"]
+  );
+
+  const signature = hex(
+    await crypto.subtle.sign(
+      "HMAC",
+      finalKey,
+      enc(toSign)
+    )
+  );
+
+  const signed = {
+    ...headers,
+    authorization:
+      "AWS4-HMAC-SHA256 Credential=" +
+      env.B2_KEY_ID + "/" + scope +
+      ", SignedHeaders=" + signedHeaders +
+      ", Signature=" + signature
+  };
+
+  delete signed.host;
+
+  return fetch(url, {
+    method,
+    headers: signed,
+    body: body === null ? undefined : body
+  });
+}
+
+
+function xmlValue(xml, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = xml.match(
+    new RegExp("<" + escaped + ">([\\s\\S]*?)</" + escaped + ">")
+  );
+
+  return match ? match[1] : "";
+}
+
+const xmlEsc = value =>
+  String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+
+async function needB2(env) {
+  if (!b2Ready(env)) {
+    throw new Error(
+      "إعدادات Backblaze B2 غير مكتملة في Secrets"
+    );
+  }
+}
+
+
+// المعالج الرئيسي
+
+async function handle(req, env) {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: cors });
+  }
+
+  const u = new URL(req.url);
+  const p = u.pathname;
+
+  if (!env.DB) {
+    return json({ error: "D1 binding DB is not configured" }, 503);
+  }
+
+  if (p === "/api/health") {
+    return json({
+      ok: true,
+      service: "WBF API",
+      configured: !!env.JWT_SECRET && !!env.ADMIN_PASSWORD,
+      database: true,
+      features: {
+        accounts: true,
+        messages: true,
+        exams: true,
+        results: true,
+        files: b2Ready(env),
+        announcements: true
+      }
+    });
+  }
+
+  if (!env.JWT_SECRET) {
+    return json({
+      error: "JWT_SECRET secret is not configured"
+    }, 503);
+  }
+
+
+  // تسجيل الدخول
+
+  if (p === "/api/login" && req.method === "POST") {
+    const b = await req.json();
+
+    if (b.role === "admin") {
+      if (
+        !env.ADMIN_PASSWORD ||
+        b.password !== env.ADMIN_PASSWORD
+      ) {
+        return json({
+          error: "بيانات الإدارة غير صحيحة"
+        }, 401);
+      }
+
+      const token = await sign({
+        sub: "admin",
+        role: "admin",
+        exp: Date.now() / 1000 + 86400
+      }, env.JWT_SECRET);
+
+      return json({
+        token,
+        role: "admin",
+        name: "WBF Maestro",
+        account: {
+          role: "admin",
+          display_name: "WBF Maestro"
+        }
+      });
+    }
+
+    const user = await env.DB.prepare(
+      "SELECT * FROM users WHERE username=? AND enabled=1"
+    ).bind(String(b.username || "")).first();
+
+    if (
+      !user ||
+      !["student", "teacher"].includes(b.role) ||
+      user.role !== b.role ||
+      (
+        b.role === "student" &&
+        user.class_id !== String(b.class_id || "")
+      )
+    ) {
+      return json({
+        error: "بيانات الدخول غير صحيحة"
+      }, 401);
+    }
+
+    const stored = String(user.password_hash || "").split(":");
+
+    if (stored.length !== 2) {
+      return json({
+        error: "بيانات الدخول غير صحيحة"
+      }, 401);
+    }
+
+    const pass = await hashPassword(
+      String(b.password || ""),
+      stored[0]
+    );
+
+    if (pass.hash !== stored[1]) {
+      return json({
+        error: "بيانات الدخول غير صحيحة"
+      }, 401);
+    }
+
+    const token = await sign({
+      sub: user.id,
+      role: user.role,
+      class_id: user.class_id,
+      name: user.display_name,
+      subject: user.subject || "",
+      exp: Date.now() / 1000 + 86400
+    }, env.JWT_SECRET);
+
+    return json({
+      token,
+      role: user.role,
+      name: user.display_name,
+      class_id: user.class_id,
+      subject: user.subject || "",
+      account: {
+        id: user.id,
+        username: user.username,
+        role: user.role,
+        class_id: user.class_id,
+        display_name: user.display_name,
+        subject: user.subject || ""
+      }
+    });
+  }
+
+
+  // التحقق من تسجيل الدخول
+
+  const who = await auth(req, env);
+
+  if (!who) {
+    return json({ error: "يلزم تسجيل الدخول" }, 401);
+  }
+
+
+  // المستخدمون
+
+  if (p === "/api/users" && req.method === "GET") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    const { results } = await env.DB.prepare(
+      "SELECT id,username,display_name,role,class_id,subject,enabled,created_at FROM users ORDER BY class_id,role,display_name"
+    ).all();
+
+    return json({ users: results });
+  }
+
+  if (p === "/api/users" && req.method === "POST") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    const b = await req.json();
+
+    if (
+      !["11", "12", "13"].includes(String(b.class_id)) ||
+      !["student", "teacher"].includes(b.role) ||
+      !String(b.username || "").trim() ||
+      !String(b.display_name || "").trim() ||
+      String(b.password || "").length < 4
+    ) {
+      return json({
+        error: "راجع الحقول؛ كلمة السر 4 أحرف على الأقل"
+      }, 400);
+    }
+
+    const { hash, salt } = await hashPassword(b.password);
+
+    try {
+      await env.DB.prepare(
+        "INSERT INTO users(id,username,display_name,password_hash,role,class_id,subject) VALUES(?,?,?,?,?,?,?)"
+      ).bind(
+        id(),
+        String(b.username).trim(),
+        String(b.display_name).trim(),
+        salt + ":" + hash,
+        b.role,
+        String(b.class_id),
+        String(b.subject || "")
+      ).run();
+
+      return json({ ok: true });
+    } catch {
+      return json({
+        error: "اسم المستخدم موجود بالفعل"
+      }, 409);
+    }
+  }
+
+  if (p.startsWith("/api/users/") && req.method === "DELETE") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    await env.DB.prepare(
+      "DELETE FROM users WHERE id=?"
+    ).bind(p.split("/").pop()).run();
+
+    return json({ ok: true });
+  }
+
+
+  // الإعلانات
+
+  if (p === "/api/announcements" && req.method === "GET") {
+    const cls = who.role === "admin"
+      ? String(u.searchParams.get("class_id") || "all")
+      : who.class_id;
+
+    if (
+      who.role !== "admin" &&
+      !["student", "teacher"].includes(who.role)
+    ) {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    let q;
+
+    if (cls === "all") {
+      q = await env.DB.prepare(
+        "SELECT * FROM announcements ORDER BY created_at DESC LIMIT 100"
+      ).all();
+    } else {
+      q = await env.DB.prepare(
+        "SELECT * FROM announcements WHERE class_id=? OR class_id='all' ORDER BY created_at DESC LIMIT 100"
+      ).bind(cls).all();
+    }
+
+    return json({ announcements: q.results });
+  }
+
+  if (p === "/api/announcements" && req.method === "POST") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    const b = await req.json();
+    const cls = String(b.class_id || "");
+
+    if (
+      !["11", "12", "13", "all"].includes(cls) ||
+      !String(b.title || "").trim() ||
+      !String(b.body || "").trim()
+    ) {
+      return json({ error: "أكمل بيانات الإعلان" }, 400);
+    }
+
+    await env.DB.prepare(
+      "INSERT INTO announcements(id,class_id,title,body) VALUES(?,?,?,?)"
+    ).bind(
+      id(),
+      cls,
+      String(b.title).trim(),
+      String(b.body).trim()
+    ).run();
+
+    return json({ ok: true });
+  }
+
+  const announcementDelete = p.match(/^\/api\/announcements\/([^/]+)$/);
+  if (announcementDelete && req.method === "DELETE") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+    const result = await env.DB.prepare(
+      "DELETE FROM announcements WHERE id=?"
+    ).bind(announcementDelete[1]).run();
+    return json({ ok: true, changes: result.meta?.changes || 0 });
+  }
+
+
+  // بدء رفع الملف
+
+  if (p === "/api/files/init" && req.method === "POST") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    await needB2(env);
+
+    const b = await req.json();
+    const cls = String(b.class_id || "");
+    const size = Number(b.size);
+    const targets = Array.isArray(b.target_classes)
+      ? [...new Set(b.target_classes.map(String).filter(x => ["11", "12", "13"].includes(x)))]
+      : (cls === "all" ? [] : [cls]);
+
+    if (
+      !["11", "12", "13", "all"].includes(cls) ||
+      
+      !String(b.subject || "").trim() ||
+      !String(b.title || "").trim() ||
+      !Number.isSafeInteger(size) ||
+      size < 1 ||
+      size > MAX_FILE ||
+      String(b.mime) !== "application/pdf"
+    ) {
+      return json({
+        error: "بيانات الملف غير صحيحة أو تجاوز 500 ميجابايت"
+      }, 400);
+    }
+
+    const fileId = id();
+    const objectKey = (cls === "all" ? "library" : cls) + "/" + fileId + ".pdf";
+
+    const r = await s3(
+      env,
+      "POST",
+      objectKey,
+      new URLSearchParams([["uploads", ""]]),
+      null,
+      "application/pdf"
+    );
+
+    const xml = await r.text();
+
+    if (!r.ok) {
+      return json({
+        error: "فشل بدء الرفع إلى B2: " + xml.slice(0, 250)
+      }, 502);
+    }
+
+    const multipartId = xmlValue(xml, "UploadId");
+
+    if (!multipartId) {
+      return json({
+        error: "لم يرجع B2 رقم عملية الرفع"
+      }, 502);
+    }
+
+    const uploadId = id();
+
+    await env.DB.prepare(
+      "INSERT INTO uploads(id,class_id,subject,category,title,object_key,multipart_id,size,mime) VALUES(?,?,?,?,?,?,?,?,?)"
+    ).bind(
+      uploadId,
+      cls,
+      String(b.subject).trim(),
+      String(b.category || "أخرى"),
+      String(b.title).trim(),
+      objectKey,
+      multipartId,
+      size,
+      "application/pdf"
+    ).run();
+
+    if (cls === "all") {
+      for (const target of targets) {
+        await env.DB.prepare(
+          "INSERT OR IGNORE INTO upload_targets(upload_id,class_id) VALUES(?,?)"
+        ).bind(uploadId, target).run();
+      }
+    }
+
+    return json({
+      upload_id: uploadId,
+      part_size: PART_SIZE
+    });
+  }
+
+
+  // رفع جزء من الملف
+
+  if (p === "/api/files/part" && req.method === "PUT") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    await needB2(env);
+
+    const uploadId =
+      req.headers.get("X-Upload-Id") || "";
+
+    const num = Number(
+      req.headers.get("X-Part-Number")
+    );
+
+    if (
+      !Number.isInteger(num) ||
+      num < 1 ||
+      num > 64
+    ) {
+      return json({
+        error: "رقم الجزء غير صحيح"
+      }, 400);
+    }
+
+    const up = await env.DB.prepare(
+      "SELECT * FROM uploads WHERE id=?"
+    ).bind(uploadId).first();
+
+    if (!up) {
+      return json({
+        error: "عملية الرفع غير موجودة"
+      }, 404);
+    }
+
+    const body = await req.arrayBuffer();
+
+    const expected = Math.min(
+      PART_SIZE,
+      up.size - (num - 1) * PART_SIZE
+    );
+
+    if (
+      !body.byteLength ||
+      body.byteLength !== expected
+    ) {
+      return json({
+        error: "حجم الجزء غير صحيح"
+      }, 400);
+    }
+
+    const r = await s3(
+      env,
+      "PUT",
+      up.object_key,
+      new URLSearchParams([
+        ["partNumber", String(num)],
+        ["uploadId", up.multipart_id]
+      ]),
+      body,
+      "application/octet-stream"
+    );
+
+    const txt = await r.text();
+
+    if (!r.ok) {
+      return json({
+        error: "فشل رفع الجزء إلى B2: " + txt.slice(0, 250)
+      }, 502);
+    }
+
+    return json({
+      ok: true,
+      etag: r.headers.get("ETag") || xmlValue(txt, "ETag")
+    });
+  }
+
+
+  // إنهاء رفع الملف
+
+  if (p === "/api/files/complete" && req.method === "POST") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    await needB2(env);
+
+    const b = await req.json();
+
+    const up = await env.DB.prepare(
+      "SELECT * FROM uploads WHERE id=?"
+    ).bind(String(b.upload_id || "")).first();
+
+    if (!up) {
+      return json({
+        error: "عملية الرفع غير موجودة"
+      }, 404);
+    }
+
+    const expected = Math.ceil(up.size / PART_SIZE);
+    const parts = Array.isArray(b.parts) ? b.parts : [];
+
+    if (
+      parts.length !== expected ||
+      parts.some((x, i) =>
+        Number(x.part_number) !== i + 1 ||
+        !String(x.etag || "").trim()
+      )
+    ) {
+      return json({
+        error: "قائمة أجزاء الملف غير مكتملة"
+      }, 400);
+    }
+
+    const xml =
+      "<CompleteMultipartUpload>" +
+      parts.map(x =>
+        "<Part><PartNumber>" +
+        Number(x.part_number) +
+        "</PartNumber><ETag>" +
+        xmlEsc(x.etag) +
+        "</ETag></Part>"
+      ).join("") +
+      "</CompleteMultipartUpload>";
+
+    const r = await s3(
+      env,
+      "POST",
+      up.object_key,
+      new URLSearchParams([["uploadId", up.multipart_id]]),
+      enc(xml),
+      "application/xml"
+    );
+
+    const txt = await r.text();
+
+    if (!r.ok || /<Error[\s>]/i.test(txt)) {
+      return json({
+        error: "فشل إنهاء الرفع في B2: " + txt.slice(0, 300)
+      }, 502);
+    }
+
+    await env.DB.prepare(
+      "INSERT INTO files(id,class_id,subject,category,title,object_key,size,mime) VALUES(?,?,?,?,?,?,?,?)"
+    ).bind(
+      up.id,
+      up.class_id,
+      up.subject,
+      up.category,
+      up.title,
+      up.object_key,
+      up.size,
+      up.mime
+    ).run();
+
+    if (up.class_id === "all") {
+      await env.DB.prepare(
+        "INSERT INTO file_targets(file_id,class_id) SELECT upload_id,class_id FROM upload_targets WHERE upload_id=?"
+      ).bind(up.id).run();
+      await env.DB.prepare(
+        "DELETE FROM upload_targets WHERE upload_id=?"
+      ).bind(up.id).run();
+    }
+
+    await env.DB.prepare(
+      "DELETE FROM uploads WHERE id=?"
+    ).bind(up.id).run();
+
+    return json({
+      ok: true,
+      file_id: up.id
+    });
+  }
+
+
+  // قائمة الملفات
+
+  if (p === "/api/files" && req.method === "GET") {
+    const cls = String(
+      u.searchParams.get("class_id") || who.class_id || ""
+    );
+
+    if (
+      who.role !== "admin" &&
+      cls !== who.class_id
+    ) {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    if (cls === "all" && who.role === "admin") {
+      const { results } = await env.DB.prepare(
+        "SELECT files.id,files.class_id,files.subject,files.category,files.title,files.size,files.mime,files.created_at,(SELECT GROUP_CONCAT(class_id, ',') FROM file_targets WHERE file_id=files.id) AS target_classes FROM files ORDER BY files.created_at DESC"
+      ).all();
+      return json({ files: results });
+    }
+    if (!["11", "12", "13"].includes(cls)) {
+      return json({ error: "حدد الفصل" }, 400);
+    }
+
+    const { results } = await env.DB.prepare(
+      "SELECT DISTINCT f.id, f.class_id, f.subject, f.category, f.title, f.size, f.mime, f.created_at, (SELECT GROUP_CONCAT(class_id, ',') FROM file_targets WHERE file_id=f.id) AS target_classes FROM files f LEFT JOIN file_targets t ON t.file_id=f.id WHERE f.class_id=? OR (f.class_id='all' AND t.class_id=?) ORDER BY f.created_at DESC"
+    ).bind(cls, cls).all();
+
+    return json({ files: results });
+  }
+
+
+  // تعيين ملف مركزي إلى الفصول
+  const fileAssign = p.match(/^\/api\/files\/([^/]+)\/assign$/);
+  if (fileAssign && req.method === "POST") {
+    if (who.role !== "admin") return json({ error: "غير مسموح" }, 403);
+    const b = await req.json();
+    const targets = Array.isArray(b.target_classes)
+      ? [...new Set(b.target_classes.map(String).filter(x => ["11", "12", "13"].includes(x)))]
+      : [];
+    const f = await env.DB.prepare("SELECT * FROM files WHERE id=?").bind(fileAssign[1]).first();
+    if (!f) return json({ error: "الملف غير موجود" }, 404);
+    await env.DB.prepare("UPDATE files SET class_id='all' WHERE id=?").bind(f.id).run();
+    await env.DB.prepare("DELETE FROM file_targets WHERE file_id=?").bind(f.id).run();
+    for (const cls of targets) {
+      await env.DB.prepare("INSERT INTO file_targets(file_id,class_id) VALUES(?,?)").bind(f.id, cls).run();
+    }
+    return json({ ok: true, target_classes: targets });
+  }
+
+  // تحميل ملف
+
+  const fileDownload = p.match(
+    /^\/api\/files\/([^/]+)\/download$/
+  );
+
+  if (fileDownload && req.method === "GET") {
+    await needB2(env);
+
+    const f = await env.DB.prepare(
+      "SELECT * FROM files WHERE id=?"
+    ).bind(fileDownload[1]).first();
+
+    let assigned = false;
+    if (f && f.class_id === "all" && who.role !== "admin") {
+      const target = await env.DB.prepare(
+        "SELECT 1 AS ok FROM file_targets WHERE file_id=? AND class_id=?"
+      ).bind(f.id, who.class_id).first();
+      assigned = !!target;
+    }
+    if (
+      !f ||
+      (who.role !== "admin" && f.class_id !== who.class_id && !assigned)
+    ) {
+      return json({ error: "الملف غير موجود" }, 404);
+    }
+
+    const r = await s3(env, "GET", f.object_key);
+
+    if (!r.ok) {
+      return json({
+        error: "تعذر تحميل الملف من التخزين"
+      }, 502);
+    }
+
+    return new Response(r.body, {
+      status: 200,
+      headers: {
+        ...cors,
+        "Content-Type": "application/pdf",
+        "Content-Disposition":
+          "inline; filename*=UTF-8''" +
+          encodeURIComponent(f.title + ".pdf"),
+        "Cache-Control": "private, max-age=300"
+      }
+    });
+  }
+
+
+  // حذف ملف
+
+  const fileDelete = p.match(
+    /^\/api\/files\/([^/]+)$/
+  );
+
+  if (fileDelete && req.method === "DELETE") {
+    if (who.role !== "admin") {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    await needB2(env);
+
+    const f = await env.DB.prepare(
+      "SELECT * FROM files WHERE id=?"
+    ).bind(fileDelete[1]).first();
+
+    if (!f) {
+      return json({
+        error: "الملف غير موجود"
+      }, 404);
+    }
+
+    const r = await s3(
+      env,
+      "DELETE",
+      f.object_key
+    );
+
+    if (!r.ok && r.status !== 404) {
+      return json({
+        error: "تعذر حذف الملف من التخزين"
+      }, 502);
+    }
+
+    await env.DB.prepare(
+      "DELETE FROM file_targets WHERE file_id=?"
+    ).bind(f.id).run();
+    await env.DB.prepare(
+      "DELETE FROM files WHERE id=?"
+    ).bind(f.id).run();
+
+    return json({ ok: true });
+  }
+  
+  
+  // تفاصيل الامتحان
+
+  if (
+    /^\/api\/exams\/[^/]+$/.test(p) &&
+    req.method === "GET"
+  ) {
+    const examId = p.split("/")[3];
+
+    const ex = await env.DB.prepare(
+      "SELECT * FROM exams WHERE id=?"
+    ).bind(examId).first();
+
+    if (
+      !ex ||
+      (
+        who.role !== "admin" &&
+        ex.class_id !== who.class_id
+      )
+    ) {
+      return json({
+        error: "الامتحان غير متاح"
+      }, 404);
+    }
+
+    let qs = JSON.parse(ex.questions_json);
+
+    if (who.role === "student") {
+      qs = qs.map(({ correct, ...q }) => q);
+    }
+
+    return json({
+      exam: {
+        id: ex.id,
+        title: ex.title,
+        subject: ex.subject,
+        questions: qs
+      }
+    });
+  }
+  
+
+  // قائمة الامتحانات
+
+  if (p === "/api/exams" && req.method === "GET") {
+    const cls = who.role === "admin"
+      ? String(u.searchParams.get("class_id") || "")
+      : who.class_id;
+
+    if (!["11", "12", "13"].includes(cls)) {
+      return json({ error: "حدد الفصل" }, 400);
+    }
+
+    const { results } = await env.DB.prepare(
+      "SELECT id,class_id,subject,title,teacher_id,created_at FROM exams WHERE class_id=? ORDER BY created_at DESC"
+    ).bind(cls).all();
+
+    return json({ exams: results });
+  }
+  
+  
+  // إنشاء امتحان
+
+  if (p === "/api/exams" && req.method === "POST") {
+    if (who.role !== "teacher") {
+      return json({
+        error: "إنشاء الامتحان للمدرسين فقط"
+      }, 403);
+    }
+
+    const b = await req.json();
+
+    if (
+      !String(b.title || "").trim() ||
+      !Array.isArray(b.questions) ||
+      !b.questions.length ||
+      b.questions.length > 50
+    ) {
+      return json({
+        error: "امتحان من 1 إلى 50 سؤالًا"
+      }, 400);
+    }
+
+    const exam = id();
+
+    await env.DB.prepare(
+      "INSERT INTO exams(id,class_id,subject,title,teacher_id,questions_json) VALUES(?,?,?,?,?,?)"
+    ).bind(
+      exam,
+      who.class_id,
+      who.subject || "",
+      String(b.title).trim(),
+      who.sub,
+      JSON.stringify(b.questions)
+    ).run();
+
+    return json({
+      ok: true,
+      id: exam
+    });
+  }
+  
+  
+  // تسليم الامتحان
+
+  if (
+    /^\/api\/exams\/[^/]+\/submit$/.test(p) &&
+    req.method === "POST"
+  ) {
+    if (who.role !== "student") {
+      return json({
+        error: "الطلاب فقط"
+      }, 403);
+    }
+
+    const examId = p.split("/")[3];
+
+    const exam = await env.DB.prepare(
+      "SELECT * FROM exams WHERE id=? AND class_id=?"
+    ).bind(examId, who.class_id).first();
+
+    if (!exam) {
+      return json({
+        error: "الامتحان غير موجود"
+      }, 404);
+    }
+
+    const answers = await req.json();
+    const qs = JSON.parse(exam.questions_json);
+
+    let score = 0;
+
+    qs.forEach((q, i) => {
+      if (Number(answers[i]) === Number(q.correct)) {
+        score++;
+      }
+    });
+
+    await env.DB.prepare(
+      "INSERT INTO results(id,exam_id,student_id,score,total,answers_json) VALUES(?,?,?,?,?,?)"
+    ).bind(
+      id(),
+      examId,
+      who.sub,
+      score,
+      qs.length,
+      JSON.stringify(answers)
+    ).run();
+
+    return json({
+      score,
+      total: qs.length
+    });
+  }
+  
+  
+  // النتائج
+
+  if (p === "/api/results" && req.method === "GET") {
+    if (who.role === "student") {
+      const { results } = await env.DB.prepare(
+        "SELECT results.score,results.total,results.created_at,exams.title,exams.subject FROM results JOIN exams ON exams.id=results.exam_id WHERE student_id=? ORDER BY results.created_at DESC"
+      ).bind(who.sub).all();
+
+      return json({ results });
+    }
+
+    if (who.role === "admin") {
+      const cls = String(
+        u.searchParams.get("class_id") || ""
+      );
+
+      if (!["11", "12", "13"].includes(cls)) {
+        return json({ error: "حدد الفصل" }, 400);
+      }
+
+      const { results } = await env.DB.prepare(
+        "SELECT results.id,results.exam_id,results.student_id,results.score,results.total,results.answers_json,results.created_at,users.display_name,exams.title AS exam_title FROM results JOIN users ON users.id=results.student_id JOIN exams ON exams.id=results.exam_id WHERE exams.class_id=? ORDER BY results.created_at DESC"
+      ).bind(cls).all();
+
+      return json({ results });
+    }
+
+    if (who.role === "teacher") {
+      const { results } = await env.DB.prepare(
+        "SELECT results.id,results.exam_id,results.student_id,results.score,results.total,results.answers_json,results.created_at,users.display_name,exams.title AS exam_title FROM results JOIN users ON users.id=results.student_id JOIN exams ON exams.id=results.exam_id WHERE exams.teacher_id=? ORDER BY results.created_at DESC"
+      ).bind(who.sub).all();
+
+      return json({ results });
+    }
+
+    return json({ error: "غير مسموح" }, 403);
+  }
+
+
+  // الرسائل
+
+  if (p === "/api/messages" && req.method === "GET") {
+    if (who.role === "admin") {
+      const cls = String(
+        u.searchParams.get("class_id") || ""
+      );
+
+      if (!["11", "12", "13"].includes(cls)) {
+        return json({ error: "حدد الفصل" }, 400);
+      }
+
+      const { results } = await env.DB.prepare(
+        "SELECT * FROM messages WHERE class_id=? ORDER BY created_at DESC"
+      ).bind(cls).all();
+
+      return json({ messages: results });
+    }
+
+    if (!["student", "teacher"].includes(who.role)) {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM messages WHERE class_id=? AND (sender_id=? OR recipient_id=? OR recipient_id IS NULL) ORDER BY created_at DESC"
+    ).bind(
+      who.class_id,
+      who.sub,
+      who.sub
+    ).all();
+
+    return json({ messages: results });
+  }
+
+  if (p === "/api/messages" && req.method === "POST") {
+    const b = await req.json();
+
+    if (!String(b.body || "").trim()) {
+      return json({
+        error: "اكتب الرسالة"
+      }, 400);
+    }
+
+    if (who.role === "admin") {
+      if (
+        !["11", "12", "13"].includes(String(b.class_id)) ||
+        !b.recipient_id
+      ) {
+        return json({
+          error: "حدد الفصل والرسالة الأصلية"
+        }, 400);
+      }
+
+      await env.DB.prepare(
+        "INSERT INTO messages(id,class_id,sender_id,recipient_id,body) VALUES(?,?,?,?,?)"
+      ).bind(
+        id(),
+        String(b.class_id),
+        "admin",
+        b.recipient_id,
+        String(b.body).trim()
+      ).run();
+
+      return json({ ok: true });
+    }
+
+    if (!["student", "teacher"].includes(who.role)) {
+      return json({ error: "غير مسموح" }, 403);
+    }
+
+    await env.DB.prepare(
+      "INSERT INTO messages(id,class_id,sender_id,recipient_id,body) VALUES(?,?,?,?,?)"
+    ).bind(
+      id(),
+      who.class_id,
+      who.sub,
+      b.recipient_id || null,
+      String(b.body).trim()
+    ).run();
+
+    return json({ ok: true });
+  }
+
+
+  return json({
+    error: "Not found"
+  }, 404);
+}
+
+
+export default {
+  async fetch(req, env) {
+    try {
+      return await handle(req, env);
+    } catch (e) {
+      return json({
+        error: e?.message || "Server error"
+      }, 500);
+    }
+  }
+};
