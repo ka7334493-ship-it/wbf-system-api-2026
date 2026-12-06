@@ -653,7 +653,10 @@ async function handle(req, env) {
     if (!valid) return json({error:"محتوى الصورة غير صالح"},400);
     const imageId=id(), objectKey="announcements/"+imageId+"."+ext;
     const stored=await s3(env,"PUT",objectKey,new URLSearchParams(),body,mime);
-    if (!stored.ok) return json({error:"فشل رفع الصورة إلى التخزين"},502);
+    if (!stored.ok) {
+      const storageDetail = (await stored.text()).slice(0, 250);
+      return json({error:"فشل رفع الصورة إلى التخزين (HTTP " + stored.status + "): " + storageDetail},502);
+    }
     await env.DB.prepare("CREATE TABLE IF NOT EXISTS announcement_images (id TEXT PRIMARY KEY, announcement_id TEXT, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, owner_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
     await env.DB.prepare("INSERT INTO announcement_images(id,announcement_id,object_key,mime,size,owner_id) VALUES(?,NULL,?,?,?,?)").bind(imageId,objectKey,mime,body.byteLength,who.sub).run();
     return json({ok:true,image_id:imageId});
