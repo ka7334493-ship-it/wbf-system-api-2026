@@ -381,8 +381,12 @@ async function handle(req, env) {
       database: true,
       features: {
         accounts: true,
+        profiles: true,
+        teacher_multi_class: true,
         messages: true,
+        blocks: true,
         exams: true,
+        exam_attempt_limit: true,
         results: true,
         files: b2Ready(env),
         announcements: true
