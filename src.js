@@ -1350,7 +1350,7 @@ async function handle(req, env) {
     return json({ ok:true });
   }
 
-  const unblock = p.match(/^\\/api\\/blocks\\/([^/]+)$/);
+  const unblock = p.match(/^\/api\/blocks\/([^/]+)$/);
   if (unblock && req.method === "DELETE") {
     await env.DB.prepare("DELETE FROM user_blocks WHERE blocker_id=? AND blocked_id=?").bind(who.sub,unblock[1]).run();
     return json({ ok:true });
