@@ -164,7 +164,8 @@ const B2_ENDPOINT = "https://s3.eu-central-003.backblazeb2.com";
 const B2_BUCKET = "wbf-files";
 
 const b2Ready = env =>
-  !!(env.B2_KEY_ID && env.B2_APPLICATION_KEY);
+  !!(String(env.B2_KEY_ID || "").trim() &&
+     String(env.B2_APPLICATION_KEY || "").trim());
 
 
 function encPath(value) {
@@ -260,7 +261,7 @@ async function s3(env, method, key, query = new URLSearchParams(), body = null, 
 
   const keyDate = await crypto.subtle.importKey(
     "raw",
-    enc("AWS4" + env.B2_APPLICATION_KEY),
+    enc("AWS4" + String(env.B2_APPLICATION_KEY || "").trim()),
     algorithm,
     false,
     ["sign"]
@@ -318,7 +319,7 @@ async function s3(env, method, key, query = new URLSearchParams(), body = null, 
     ...headers,
     authorization:
       "AWS4-HMAC-SHA256 Credential=" +
-      env.B2_KEY_ID + "/" + scope +
+      String(env.B2_KEY_ID || "").trim() + "/" + scope +
       ", SignedHeaders=" + signedHeaders +
       ", Signature=" + signature
   };
