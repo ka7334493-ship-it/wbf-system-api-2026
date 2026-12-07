@@ -777,6 +777,64 @@ async function handle(req, env) {
   }
 
 
+
+  // Educational YouTube video library
+  if (p === "/api/videos" && req.method === "POST") {
+    if (who.role !== "admin") return json({error:"إضافة الفيديوهات متاحة لمايسترو فقط"},403);
+    await needB2(env);
+    const form = await req.formData();
+    const subject = String(form.get("subject") || "").trim();
+    const title = String(form.get("title") || "").trim();
+    const description = String(form.get("description") || "").trim();
+    const videoUrl = String(form.get("video_url") || "").trim();
+    const image = form.get("thumbnail");
+    let parsed;
+    try { parsed = new URL(videoUrl); } catch { return json({error:"رابط YouTube غير صالح"},400); }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./,"");
+    if (!["youtube.com","m.youtube.com","youtu.be"].includes(host) || !["/watch","/shorts","/live","/"].some(x=>parsed.pathname===x || parsed.pathname.startsWith(x+"/"))) return json({error:"أدخل رابط فيديو من YouTube"},400);
+    if (!subject || !title || !description || !(image instanceof File)) return json({error:"أكمل المادة والعنوان والوصف والصورة المصغرة"},400);
+    const mime = String(image.type || "").toLowerCase();
+    const ext = mime === "image/jpeg" ? "jpg" : mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "";
+    if (!ext || image.size < 1 || image.size > 5*1024*1024) return json({error:"الصورة يجب أن تكون JPG أو PNG أو WEBP ولا تتجاوز 5 ميجابايت"},400);
+    const bytes = new Uint8Array(await image.arrayBuffer());
+    const valid = mime === "image/jpeg" ? bytes[0]===0xff && bytes[1]===0xd8 && bytes[2]===0xff : mime === "image/png" ? bytes[0]===0x89 && bytes[1]===0x50 && bytes[2]===0x4e && bytes[3]===0x47 : bytes.length>=12 && String.fromCharCode(...bytes.slice(0,4))==="RIFF" && String.fromCharCode(...bytes.slice(8,12))==="WEBP";
+    if (!valid) return json({error:"محتوى الصورة غير صالح"},400);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, subject TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, video_url TEXT NOT NULL, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+    const videoId=id(), objectKey="videos/"+videoId+"."+ext;
+    const stored=await s3(env,"PUT",objectKey,new URLSearchParams(),bytes,mime);
+    if (!stored.ok) return json({error:"فشل رفع الصورة المصغرة إلى التخزين"},502);
+    await env.DB.prepare("INSERT INTO videos(id,subject,title,description,video_url,object_key,mime,size) VALUES(?,?,?,?,?,?,?,?)").bind(videoId,subject,title,description,videoUrl,objectKey,mime,bytes.byteLength).run();
+    return json({ok:true,video_id:videoId});
+  }
+  if (p === "/api/videos" && req.method === "GET") {
+    if (!["admin","teacher","student"].includes(who.role)) return json({error:"غير مسموح"},403);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, subject TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, video_url TEXT NOT NULL, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+    const {results}=await env.DB.prepare("SELECT id,subject,title,description,video_url,mime,created_at FROM videos ORDER BY created_at DESC").all();
+    return json({videos:results.map(v=>({...v,thumbnail_url:"/api/videos/"+v.id+"/thumbnail"}))});
+  }
+  const videoThumb = p.match(/^\/api\/videos\/([^/]+)\/thumbnail$/);
+  if (videoThumb && req.method === "GET") {
+    await needB2(env);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, subject TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, video_url TEXT NOT NULL, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+    const v=await env.DB.prepare("SELECT object_key,mime FROM videos WHERE id=?").bind(videoThumb[1]).first();
+    if (!v) return json({error:"الصورة غير موجودة"},404);
+    const image=await s3(env,"GET",v.object_key);
+    if (!image.ok) return json({error:"تعذر تحميل الصورة المصغرة"},502);
+    return new Response(image.body,{status:200,headers:{...cors,"Content-Type":v.mime,"Cache-Control":"private, max-age=600"}});
+  }
+  const videoDelete = p.match(/^\/api\/videos\/([^/]+)$/);
+  if (videoDelete && req.method === "DELETE") {
+    if (who.role !== "admin") return json({error:"غير مسموح"},403);
+    await needB2(env);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, subject TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, video_url TEXT NOT NULL, object_key TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
+    const v=await env.DB.prepare("SELECT * FROM videos WHERE id=?").bind(videoDelete[1]).first();
+    if (!v) return json({error:"الفيديو غير موجود"},404);
+    const deleted=await s3(env,"DELETE",v.object_key);
+    if (!deleted.ok && deleted.status!==404) return json({error:"تعذر حذف الصورة من التخزين"},502);
+    await env.DB.prepare("DELETE FROM videos WHERE id=?").bind(v.id).run();
+    return json({ok:true});
+  }
+
   // بدء رفع الملف
 
   if (p === "/api/files/init" && req.method === "POST") {
