@@ -638,7 +638,7 @@ async function handle(req, env) {
   }
 
   if (p === "/api/announcements/image" && req.method === "POST") {
-    if (!["admin","teacher","student"].includes(who.role)) return json({error:"غير مسموح"},403);
+    if (who.role !== "admin") return json({error:"نشر الإعلانات المصوّرة والبوسترات متاح لمايسترو فقط"},403);
     await needB2(env);
     const mime = String(req.headers.get("Content-Type") || "").split(";")[0].toLowerCase();
     const ext = mime === "image/jpeg" ? "jpg" : mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "";
@@ -697,7 +697,8 @@ async function handle(req, env) {
       ).bind(cls).all();
     }
 
-    return json({ announcements: q.results.map(a => ({...a,image_url:a.image_id ? `/api/announcements/${a.id}/image` : null})) });
+    const visibleAnnouncements = q.results.filter(a => who.role === "admin" || !a.image_id || a.sender_role === "admin");
+    return json({ announcements: visibleAnnouncements.map(a => ({...a,image_url:a.image_id ? `/api/announcements/${a.id}/image` : null})) });
   }
 
   if (p === "/api/announcements" && req.method === "POST") {
@@ -706,6 +707,9 @@ async function handle(req, env) {
     }
 
     const b = await req.json();
+    if (b.image_id && who.role !== "admin") {
+      return json({ error: "نشر الإعلانات المصوّرة والبوسترات متاح لمايسترو فقط" }, 403);
+    }
     const cls = String(b.class_id || "all");
     const hasText = String(b.title || "").trim() || String(b.body || "").trim();
     if (
