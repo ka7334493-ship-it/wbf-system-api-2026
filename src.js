@@ -1248,6 +1248,37 @@ async function handle(req, env) {
   }
   
 
+  // حذف جميع الامتحانات من جميع المستخدمين — صلاحية الإدارة فقط
+  if (p === "/api/exams/clear" && req.method === "DELETE") {
+    if (who.role !== "admin") {
+      return json({ error: "هذه الصلاحية لقائد المنظومة فقط" }, 403);
+    }
+
+    const examCount = await env.DB.prepare("SELECT COUNT(*) AS total FROM exams").first();
+    const resultCount = await env.DB.prepare("SELECT COUNT(*) AS total FROM results").first();
+
+    // حذف المحاولات أولاً إذا كان جدولها موجوداً في قاعدة البيانات.
+    const attemptsTable = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='exam_attempts'"
+    ).first();
+    let deletedAttempts = 0;
+    if (attemptsTable) {
+      const attempts = await env.DB.prepare("DELETE FROM exam_attempts").run();
+      deletedAttempts = attempts.meta?.changes ?? 0;
+    }
+
+    const resultsDeleted = await env.DB.prepare("DELETE FROM results").run();
+    const examsDeleted = await env.DB.prepare("DELETE FROM exams").run();
+
+    return json({
+      ok: true,
+      deleted_exams: examsDeleted.meta?.changes ?? examCount?.total ?? 0,
+      deleted_results: resultsDeleted.meta?.changes ?? resultCount?.total ?? 0,
+      deleted_attempts: deletedAttempts,
+      scope: "all_users"
+    });
+  }
+
   // قائمة الامتحانات
 
   if (p === "/api/exams" && req.method === "GET") {
