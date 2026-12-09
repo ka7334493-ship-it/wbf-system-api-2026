@@ -1579,7 +1579,7 @@ async function handle(req, env) {
       await env.DB.prepare("INSERT INTO contacts(owner_id,contact_id,display_name) VALUES(?,?,?) ON CONFLICT(owner_id,contact_id) DO UPDATE SET display_name=excluded.display_name").bind(who.sub,target.id,label).run();
       return json({ok:true,contact:{id:target.id,username:target.username,display_name:target.display_name,contact_name:label,role:target.role,class_id:target.class_id}});
     }
-    const contactRoute=p.match(/^\\/api\\/contacts\\/([^/]+)$/);
+    const contactRoute=p.match(/^\/api\/contacts\/([^/]+)$/);
     if (contactRoute && req.method === "PUT") {
       const b=await req.json(),label=String(b.display_name||"").trim().slice(0,60);
       if(!label)return json({error:"اكتب الاسم الجديد"},400);
