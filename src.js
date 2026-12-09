@@ -385,6 +385,7 @@ async function handle(req, env) {
         profiles: true,
         teacher_multi_class: true,
         messages: true,
+        contacts: true,
         blocks: true,
         exams: true,
         exam_attempt_limit: true,
