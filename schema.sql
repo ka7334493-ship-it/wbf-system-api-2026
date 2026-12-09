@@ -19,3 +19,6 @@ CREATE TABLE IF NOT EXISTS file_targets (
   PRIMARY KEY (file_id, class_id)
 );
 CREATE INDEX IF NOT EXISTS idx_file_targets_class ON file_targets(class_id);
+
+CREATE TABLE IF NOT EXISTS contacts (owner_id TEXT NOT NULL, contact_id TEXT NOT NULL, display_name TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(owner_id,contact_id));
+CREATE INDEX IF NOT EXISTS idx_contacts_owner ON contacts(owner_id);
