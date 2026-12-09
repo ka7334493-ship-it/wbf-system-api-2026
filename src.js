@@ -1557,6 +1557,42 @@ async function handle(req, env) {
     return json({ users:results });
   }
 
+  // جهات الاتصال الخاصة بكل حساب
+  if (p === "/api/contacts" || p.startsWith("/api/contacts/")) {
+    if (!["student", "teacher"].includes(who.role)) return json({ error:"غير مسموح" },403);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS contacts (owner_id TEXT NOT NULL, contact_id TEXT NOT NULL, display_name TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(owner_id,contact_id))").run();
+    if (p === "/api/contacts" && req.method === "GET") {
+      const cls = u.searchParams.get("class_id");
+      if (who.role === "teacher" && cls && !(await teacherHasClass(env,who,String(cls)))) return json({error:"غير مسموح لهذا الفصل"},403);
+      const {results}=await env.DB.prepare(
+        "SELECT c.contact_id AS id,u.username,u.display_name AS account_name,c.display_name AS contact_name,u.role,u.class_id,c.created_at FROM contacts c JOIN users u ON u.id=c.contact_id WHERE c.owner_id=? AND u.enabled=1 AND (? IS NULL OR u.class_id=?) ORDER BY c.display_name COLLATE NOCASE"
+      ).bind(who.sub,who.role === "teacher" && cls ? String(cls) : null,who.role === "teacher" && cls ? String(cls) : null).all();
+      return json({contacts:results});
+    }
+    if (p === "/api/contacts" && req.method === "POST") {
+      const b=await req.json(), username=String(b.username||"").trim(), label=String(b.display_name||"").trim().slice(0,60);
+      const cls=who.role === "teacher" ? String(b.class_id||who.class_id) : String(who.class_id);
+      if (who.role === "teacher" && !(await teacherHasClass(env,who,cls))) return json({error:"غير مسموح لهذا الفصل"},403);
+      if (username.length<2 || !label) return json({error:"اكتب اسم المستخدم والاسم الذي تريد حفظه"},400);
+      const target=await env.DB.prepare("SELECT id,username,display_name,role,class_id FROM users WHERE username=? COLLATE NOCASE AND enabled=1").bind(username).first();
+      if (!target || target.id===who.sub || target.class_id!==cls) return json({error:"لم نعثر على حساب بهذا الاسم في الفصل المحدد"},404);
+      await env.DB.prepare("INSERT INTO contacts(owner_id,contact_id,display_name) VALUES(?,?,?) ON CONFLICT(owner_id,contact_id) DO UPDATE SET display_name=excluded.display_name").bind(who.sub,target.id,label).run();
+      return json({ok:true,contact:{id:target.id,username:target.username,display_name:target.display_name,contact_name:label,role:target.role,class_id:target.class_id}});
+    }
+    const contactRoute=p.match(/^\\/api\\/contacts\\/([^/]+)$/);
+    if (contactRoute && req.method === "PUT") {
+      const b=await req.json(),label=String(b.display_name||"").trim().slice(0,60);
+      if(!label)return json({error:"اكتب الاسم الجديد"},400);
+      const result=await env.DB.prepare("UPDATE contacts SET display_name=? WHERE owner_id=? AND contact_id=?").bind(label,who.sub,contactRoute[1]).run();
+      if(!(result.meta?.changes))return json({error:"جهة الاتصال غير موجودة"},404);
+      return json({ok:true});
+    }
+    if (contactRoute && req.method === "DELETE") {
+      await env.DB.prepare("DELETE FROM contacts WHERE owner_id=? AND contact_id=?").bind(who.sub,contactRoute[1]).run();
+      return json({ok:true});
+    }
+  }
+
   // حظر المستخدمين
 
   if (p === "/api/blocks" && req.method === "GET") {
@@ -1613,6 +1649,15 @@ async function handle(req, env) {
       return json({ error:"غير مسموح لهذا الفصل" },403);
     }
     await env.DB.prepare("CREATE TABLE IF NOT EXISTS message_deletions (message_id TEXT NOT NULL, user_id TEXT NOT NULL, deleted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(message_id,user_id))").run();
+    const peerId=String(u.searchParams.get("with")||"");
+    if(peerId){
+      const peer=await env.DB.prepare("SELECT id,class_id FROM users WHERE id=? AND enabled=1").bind(peerId).first();
+      if(!peer || peer.id===who.sub || peer.class_id!==messageClass) return json({error:"جهة الاتصال غير متاحة في هذا الفصل"},404);
+      const {results}=await env.DB.prepare(
+        "SELECT m.*,CASE WHEN m.sender_id='admin' THEN 'إدارة WBF' ELSE u.display_name END AS sender_name,CASE WHEN m.sender_id='admin' THEN 'admin' ELSE u.username END AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND ((m.sender_id=? AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=?)) AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id=m.sender_id AND b.blocked_id=?) OR (b.blocker_id=? AND b.blocked_id=m.sender_id)) ORDER BY m.created_at ASC"
+      ).bind(messageClass,who.sub,peerId,peerId,who.sub,who.sub,who.sub,who.sub).all();
+      return json({messages:results});
+    }
     const { results } = await env.DB.prepare(
       "SELECT m.*,u.display_name AS sender_name,u.username AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND (m.sender_id=? OR m.recipient_id=? OR m.recipient_id IS NULL) AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id=m.sender_id AND b.blocked_id=?) OR (b.blocker_id=? AND b.blocked_id=m.sender_id)) ORDER BY m.created_at DESC"
     ).bind(messageClass,who.sub,who.sub,who.sub,who.sub,who.sub).all();
