@@ -789,7 +789,8 @@ async function handle(req, env) {
   }
 
   if (p === "/api/announcements" && req.method === "POST") {
-    if (!["admin", "teacher", "student"].includes(who.role)) {
+    if (who.role === "student") return json({ error: "نشر الإعلانات متاح للمعلمين ومايسترو فقط" }, 403);
+    if (!["admin", "teacher"].includes(who.role)) {
       return json({ error: "غير مسموح" }, 403);
     }
 
@@ -802,7 +803,6 @@ async function handle(req, env) {
     if (
       !["11", "12", "13", "all"].includes(cls) ||
       (!hasText && !String(b.image_id || "").trim()) ||
-      (who.role === "student" && cls !== "all") ||
       (who.role === "teacher" && cls !== "all" && !(await teacherHasClass(env, who, cls)))
     ) {
       return json({ error: "أكمل الإعلان واختر نطاقًا مسموحًا" }, 400);
@@ -1805,9 +1805,12 @@ async function handle(req, env) {
         }
       }
 
+      const adminBody = adminRecipient
+        ? await encryptPrivateMessage(env, String(b.body).trim())
+        : String(b.body).trim();
       await env.DB.prepare(
         "INSERT INTO messages(id,class_id,sender_id,recipient_id,body) VALUES(?,?,?,?,?)"
-      ).bind(id(),adminClass,"admin",adminRecipient,String(b.body).trim()).run();
+      ).bind(id(),adminClass,"admin",adminRecipient,adminBody).run();
 
       return json({ ok: true });
     }
