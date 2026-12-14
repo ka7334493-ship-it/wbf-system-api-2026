@@ -559,6 +559,7 @@ async function handle(req, env) {
   const revokeStudentSessions = p.match(/^\/api\/users\/([^/]+)\/sessions$/);
   if (revokeStudentSessions && req.method === "DELETE") {
     if (who.role !== "admin") return json({ error: "غير مسموح" }, 403);
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS login_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)").run();
     await env.DB.prepare(
       "DELETE FROM login_sessions WHERE user_id=? AND user_id IN (SELECT id FROM users WHERE role='student')"
     ).bind(revokeStudentSessions[1]).run();
