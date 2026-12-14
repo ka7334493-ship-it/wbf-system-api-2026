@@ -164,7 +164,7 @@ async function teacherHasClass(env, who, classId) {
 // إعدادات Backblaze B2
 
 const PART_SIZE = 8 * 1024 * 1024;
-const MAX_FILE = 500 * 1024 * 1024;
+const MAX_FILE = 1024 * 1024 * 1024;
 
 const B2_REGION = "eu-central-003";
 const B2_ENDPOINT = "https://s3.eu-central-003.backblazeb2.com";
@@ -913,7 +913,7 @@ async function handle(req, env) {
       String(b.mime) !== "application/pdf"
     ) {
       return json({
-        error: "بيانات الملف غير صحيحة أو تجاوز 500 ميجابايت"
+        error: "بيانات الملف غير صحيحة أو تجاوز 1 جيجابايت"
       }, 400);
     }
 
@@ -998,7 +998,7 @@ async function handle(req, env) {
     if (
       !Number.isInteger(num) ||
       num < 1 ||
-      num > 64
+      num > Math.ceil(MAX_FILE / PART_SIZE)
     ) {
       return json({
         error: "رقم الجزء غير صحيح"
