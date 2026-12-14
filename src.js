@@ -136,7 +136,7 @@ async function verify(token, secret) {
 
 async function auth(req, env) {
   const token = (req.headers.get("Authorization") || "")
-    .replace(/^Bearer\\s+/i, "");
+    .replace(/^Bearer\s+/i, "");
   const who = await verify(token, env.JWT_SECRET || "");
   if (!who) return null;
   if (who.role === "student" && who.sid) {
@@ -556,7 +556,7 @@ async function handle(req, env) {
     return json({ ok: true });
   }
 
-  const revokeStudentSessions = p.match(/^\\/api\\/users\\/([^/]+)\\/sessions$/);
+  const revokeStudentSessions = p.match(/^\/api\/users\/([^/]+)\/sessions$/);
   if (revokeStudentSessions && req.method === "DELETE") {
     if (who.role !== "admin") return json({ error: "غير مسموح" }, 403);
     await env.DB.prepare(
