@@ -136,9 +136,16 @@ async function verify(token, secret) {
 
 async function auth(req, env) {
   const token = (req.headers.get("Authorization") || "")
-    .replace(/^Bearer\s+/i, "");
-
-  return verify(token, env.JWT_SECRET || "");
+    .replace(/^Bearer\\s+/i, "");
+  const who = await verify(token, env.JWT_SECRET || "");
+  if (!who) return null;
+  if (who.role === "student" && who.sid) {
+    const session = await env.DB.prepare(
+      "SELECT id FROM login_sessions WHERE id=? AND user_id=? AND expires_at>?"
+    ).bind(who.sid, who.sub, Math.floor(Date.now()/1000)).first();
+    if (!session) return null;
+  }
+  return who;
 }
 
 async function teacherHasClass(env, who, classId) {
@@ -479,14 +486,29 @@ async function handle(req, env) {
       : [user.class_id];
     if (user.role === "teacher" && !teacherClasses.length) teacherClasses = [user.class_id];
 
+    let sessionId = null;
+    let expiresAt = Math.floor(Date.now()/1000) + 30*86400;
+    if (user.role === "student") {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS login_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+      ).run();
+      await env.DB.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_login_sessions_user ON login_sessions(user_id)"
+      ).run();
+      sessionId = id();
+      await env.DB.prepare(
+        "INSERT INTO login_sessions(id,user_id,expires_at) VALUES(?,?,?)"
+      ).bind(sessionId,user.id,expiresAt).run();
+    }
     const token = await sign({
       sub: user.id,
+      sid: sessionId,
       role: user.role,
       class_id: user.class_id,
       classes: teacherClasses,
       name: user.display_name,
       subject: user.subject || "",
-      exp: Date.now() / 1000 + 86400
+      exp: expiresAt
     }, env.JWT_SECRET);
 
     return json({
@@ -496,6 +518,7 @@ async function handle(req, env) {
       class_id: user.class_id,
       subject: user.subject || "",
       classes: teacherClasses,
+      expires_at: expiresAt,
       account: {
         id: user.id,
         username: user.username,
@@ -516,6 +539,31 @@ async function handle(req, env) {
     return json({ error: "يلزم تسجيل الدخول" }, 401);
   }
 
+
+  if (p === "/api/session" && req.method === "GET") {
+    if (who.role !== "student") return json({ error: "غير مسموح" }, 403);
+    const user = await env.DB.prepare(
+      "SELECT id,username,display_name,role,class_id,subject FROM users WHERE id=? AND enabled=1"
+    ).bind(who.sub).first();
+    if (!user) return json({ error: "الحساب غير متاح" }, 401);
+    return json({ account: user, expires_at: who.exp });
+  }
+
+  if (p === "/api/logout" && req.method === "POST") {
+    if (who.role === "student" && who.sid) {
+      await env.DB.prepare("DELETE FROM login_sessions WHERE id=? AND user_id=?").bind(who.sid,who.sub).run();
+    }
+    return json({ ok: true });
+  }
+
+  const revokeStudentSessions = p.match(/^\\/api\\/users\\/([^/]+)\\/sessions$/);
+  if (revokeStudentSessions && req.method === "DELETE") {
+    if (who.role !== "admin") return json({ error: "غير مسموح" }, 403);
+    await env.DB.prepare(
+      "DELETE FROM login_sessions WHERE user_id=? AND user_id IN (SELECT id FROM users WHERE role='student')"
+    ).bind(revokeStudentSessions[1]).run();
+    return json({ ok: true });
+  }
 
   // إحصائيات لوحة قيادة الإدارة
 
