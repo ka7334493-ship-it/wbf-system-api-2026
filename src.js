@@ -447,6 +447,7 @@ async function handle(req, env) {
         profiles: true,
         teacher_multi_class: true,
         messages: true,
+        private_message_encryption: true,
         contacts: true,
         blocks: true,
         exams: true,
