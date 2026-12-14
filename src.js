@@ -1,9 +1,9 @@
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Upload-Id,X-Part-Number",
+  "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Upload-Id,X-Part-Number,Range",
   "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-  "Access-Control-Expose-Headers": "Content-Disposition,ETag"
+  "Access-Control-Expose-Headers": "Content-Disposition,ETag,Accept-Ranges,Content-Length,Content-Range"
 };
 
 const json = (obj, status = 200) =>
@@ -203,7 +203,7 @@ function encQuery(params) {
     .join("&");
 }
 
-async function s3(env, method, key, query = new URLSearchParams(), body = null, contentType = "") {
+async function s3(env, method, key, query = new URLSearchParams(), body = null, contentType = "", extraHeaders = {}) {
   const host = new URL(B2_ENDPOINT).host;
 
   const uri =
@@ -232,6 +232,9 @@ async function s3(env, method, key, query = new URLSearchParams(), body = null, 
 
   if (contentType) {
     headers["content-type"] = contentType;
+  }
+  for (const [name, value] of Object.entries(extraHeaders || {})) {
+    if (value) headers[String(name).toLowerCase()] = String(value).trim();
   }
 
   const names = Object.keys(headers).sort();
@@ -1251,7 +1254,8 @@ async function handle(req, env) {
       return json({ error: "الملف غير موجود" }, 404);
     }
 
-    const r = await s3(env, "GET", f.object_key);
+    const rangeHeader = req.headers.get("Range");
+    const r = await s3(env, "GET", f.object_key, new URLSearchParams(), null, "", rangeHeader ? { range: rangeHeader } : {});
 
     if (!r.ok) {
       return json({
@@ -1259,16 +1263,20 @@ async function handle(req, env) {
       }, 502);
     }
 
+    const responseHeaders = {
+      ...cors,
+      "Content-Type": "application/pdf",
+      "Content-Disposition": "inline; filename*=UTF-8''" + encodeURIComponent(f.title + ".pdf"),
+      "Cache-Control": "private, max-age=300",
+      "Accept-Ranges": "bytes"
+    };
+    for (const name of ["content-length", "content-range"]) {
+      const value = r.headers.get(name);
+      if (value) responseHeaders[name] = value;
+    }
     return new Response(r.body, {
-      status: 200,
-      headers: {
-        ...cors,
-        "Content-Type": "application/pdf",
-        "Content-Disposition":
-          "inline; filename*=UTF-8''" +
-          encodeURIComponent(f.title + ".pdf"),
-        "Cache-Control": "private, max-age=300"
-      }
+      status: r.status === 206 ? 206 : 200,
+      headers: responseHeaders
     });
   }
 
