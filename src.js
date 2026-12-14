@@ -111,6 +111,18 @@ async function decryptPrivateRows(env, rows) {
   })));
 }
 
+async function migrateLegacyPrivateMessages(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT id,body FROM messages WHERE recipient_id IS NOT NULL AND body NOT LIKE 'wbfenc:v1:%' LIMIT 40"
+  ).all();
+  for (const row of (results || [])) {
+    const encrypted = await encryptPrivateMessage(env, String(row.body || ""));
+    await env.DB.prepare(
+      "UPDATE messages SET body=? WHERE id=? AND recipient_id IS NOT NULL AND body NOT LIKE 'wbfenc:v1:%'"
+    ).bind(encrypted, row.id).run();
+  }
+}
+
 async function sign(payload, secret) {
   const head = b64u(
     enc(JSON.stringify({ alg: "HS256", typ: "JWT" }))
@@ -1719,6 +1731,7 @@ async function handle(req, env) {
   // الرسائل
 
   if (p === "/api/messages" && req.method === "GET") {
+    await migrateLegacyPrivateMessages(env);
     if (who.role === "admin") {
       const cls = String(
         u.searchParams.get("class_id") || ""
