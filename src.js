@@ -487,7 +487,7 @@ async function handle(req, env) {
     if (user.role === "teacher" && !teacherClasses.length) teacherClasses = [user.class_id];
 
     let sessionId = null;
-    let expiresAt = Math.floor(Date.now()/1000) + 30*86400;
+    let expiresAt = Math.floor(Date.now()/1000) + (user.role === "student" ? 30*86400 : 86400);
     if (user.role === "student") {
       await env.DB.prepare(
         "CREATE TABLE IF NOT EXISTS login_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
