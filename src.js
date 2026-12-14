@@ -77,6 +77,40 @@ async function hashPassword(pw, saltHex) {
   };
 }
 
+
+// تشفير الرسائل الخاصة أثناء التخزين (AES-GCM).
+// مفتاح الخادم لا يُرسل إلى المتصفح أو إلى أي حساب.
+async function messageCryptoKey(env) {
+  const secret = String(env.MESSAGE_ENCRYPTION_KEY || env.JWT_SECRET || "");
+  if (!secret) throw new Error("مفتاح تشفير الرسائل غير مضبوط");
+  const raw = await crypto.subtle.digest("SHA-256", enc("WBF-private-messages-v1:" + secret));
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptPrivateMessage(env, value) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await messageCryptoKey(env);
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc(value));
+  return "wbfenc:v1:" + b64u(iv) + ":" + b64u(encrypted);
+}
+
+async function decryptPrivateMessage(env, value) {
+  const stored = String(value || "");
+  if (!stored.startsWith("wbfenc:v1:")) return stored; // الرسائل القديمة تظل قابلة للقراءة.
+  const parts = stored.split(":");
+  if (parts.length !== 4) throw new Error("تعذر فك تشفير رسالة محفوظة");
+  const key = await messageCryptoKey(env);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64u(parts[2]) }, key, unb64u(parts[3]));
+  return new TextDecoder().decode(plain);
+}
+
+async function decryptPrivateRows(env, rows) {
+  return Promise.all((rows || []).map(async row => ({
+    ...row,
+    body: row.recipient_id ? await decryptPrivateMessage(env, row.body) : row.body
+  })));
+}
+
 async function sign(payload, secret) {
   const head = b64u(
     enc(JSON.stringify({ alg: "HS256", typ: "JWT" }))
@@ -1690,10 +1724,10 @@ async function handle(req, env) {
 
       await env.DB.prepare("CREATE TABLE IF NOT EXISTS message_deletions (message_id TEXT NOT NULL, user_id TEXT NOT NULL, deleted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(message_id,user_id))").run();
       const { results } = await env.DB.prepare(
-        "SELECT m.*,COALESCE(u.display_name,'الإدارة') AS sender_name,COALESCE(u.username,'admin') AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) ORDER BY m.created_at DESC"
+        "SELECT m.*,COALESCE(u.display_name,'الإدارة') AS sender_name,COALESCE(u.username,'admin') AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND m.recipient_id IS NULL AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) ORDER BY m.created_at DESC"
       ).bind(cls,who.sub).all();
 
-      return json({ messages: results });
+      return json({ messages: await decryptPrivateRows(env,results) });
     }
 
     if (!["student", "teacher"].includes(who.role)) {
@@ -1714,7 +1748,7 @@ async function handle(req, env) {
       const {results}=await env.DB.prepare(
         "SELECT m.*,CASE WHEN m.sender_id='admin' THEN 'إدارة WBF' ELSE u.display_name END AS sender_name,CASE WHEN m.sender_id='admin' THEN 'admin' ELSE u.username END AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND ((m.sender_id=? AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=?)) AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id=m.sender_id AND b.blocked_id=?) OR (b.blocker_id=? AND b.blocked_id=m.sender_id)) ORDER BY m.created_at ASC"
       ).bind(messageClass,who.sub,peerId,peerId,who.sub,who.sub,who.sub,who.sub).all();
-      return json({messages:results});
+      return json({messages:await decryptPrivateRows(env,results)});
     }
     const { results } = await env.DB.prepare(
       "SELECT m.*,u.display_name AS sender_name,u.username AS sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_id WHERE m.class_id=? AND (m.sender_id=? OR m.recipient_id=? OR m.recipient_id IS NULL) AND NOT EXISTS (SELECT 1 FROM message_deletions md WHERE md.message_id=m.id AND md.user_id=?) AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id=m.sender_id AND b.blocked_id=?) OR (b.blocker_id=? AND b.blocked_id=m.sender_id)) ORDER BY m.created_at DESC"
@@ -1803,6 +1837,9 @@ async function handle(req, env) {
       if (blocked) return json({ error:"لا يمكن إرسال الرسالة بسبب إعدادات الحظر" },403);
     }
 
+    const messageBody = recipientId
+      ? await encryptPrivateMessage(env, String(b.body).trim())
+      : String(b.body).trim();
     await env.DB.prepare(
       "INSERT INTO messages(id,class_id,sender_id,recipient_id,body) VALUES(?,?,?,?,?)"
     ).bind(
@@ -1810,7 +1847,7 @@ async function handle(req, env) {
       messageClass,
       who.sub,
       recipientId,
-      String(b.body).trim()
+      messageBody
     ).run();
 
     return json({ ok: true });
