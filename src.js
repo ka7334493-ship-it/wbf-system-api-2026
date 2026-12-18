@@ -595,6 +595,60 @@ async function handle(req, env) {
     return json({ error: "يلزم تسجيل الدخول" }, 401);
   }
 
+  // WBF AI chat — authenticated, role-aware, and rate-limited.
+  if (p === "/api/ai/chat" && req.method === "POST") {
+    if (!env.AI || typeof env.AI.run !== "function") {
+      return json({ error: "خدمة الذكاء الاصطناعي غير مفعّلة على الخادم بعد." }, 503);
+    }
+    const allowedRoles = ["student", "teacher", "admin"];
+    if (!allowedRoles.includes(who.role)) return json({ error: "غير مسموح" }, 403);
+    const body = await req.json();
+    const incoming = Array.isArray(body.messages) ? body.messages.slice(-14) : [];
+    if (!incoming.length || incoming.length > 14) {
+      return json({ error: "المحادثة غير صالحة. أرسل رسالتك مرة أخرى." }, 400);
+    }
+    const messages = [];
+    for (const item of incoming) {
+      const role = item?.role;
+      const content = String(item?.content || "").trim();
+      if (!["user", "assistant"].includes(role) || !content || content.length > 5000) {
+        return json({ error: "إحدى رسائل المحادثة غير صالحة أو طويلة جدًا." }, 400);
+      }
+      messages.push({ role, content });
+    }
+    if (messages[messages.length - 1].role !== "user") {
+      return json({ error: "اكتب رسالة جديدة أولًا." }, 400);
+    }
+
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_usage (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at INTEGER NOT NULL)").run();
+    const since = Math.floor(Date.now() / 1000) - 3600;
+    const used = await env.DB.prepare("SELECT COUNT(*) AS n FROM ai_usage WHERE user_id=? AND created_at>?").bind(who.sub, since).first();
+    if (Number(used?.n || 0) >= 20) {
+      return json({ error: "وصلت للحد المؤقت للمحادثات. جرّب مرة أخرى بعد قليل." }, 429);
+    }
+    await env.DB.prepare("INSERT INTO ai_usage(id,user_id,created_at) VALUES(?,?,?)").bind(id(), who.sub, Math.floor(Date.now() / 1000)).run();
+
+    const roleGuide = who.role === "student"
+      ? "أنت مساعد WBF التعليمي للطلاب. ساعد الطالب في فهم المنهج، شرح الدروس، حل المسائل خطوة بخطوة، ومراجعة الإجابات. لا تعطِ إجابة واثقة إذا لم تكن متأكدًا. لا تدّعِ أنك تعرف كتابًا أو صفحة بعينها ما لم يرسلها الطالب. اطلب منه إرسال نص السؤال أو صورة واضحة عند الحاجة. شجّعه على الفهم لا الحفظ الأعمى."
+      : who.role === "teacher"
+      ? "أنت مساعد WBF للمعلمين. ساعد في شرح المناهج، إعداد أمثلة وأسئلة تدريبية وخطط مراجعة، مع الدقة والوضوح. لا تختلق معلومات عن طلاب أو بيانات المنظومة."
+      : "أنت مساعد WBF الإداري. ساعد في تنظيم العمل والأفكار وشرح خصائص المنظومة. لا تدّعِ الوصول إلى بيانات أو سجلات غير موجودة في المحادثة.";
+    const systemPrompt = roleGuide + " تحدث بالعربية المصرية البسيطة عندما يناسب السياق. كن ودودًا وخفيف الظل دون مبالغة، ونظّم الإجابة بعناوين ونقاط عند الحاجة. اشرح المصطلحات ببساطة، واسأل سؤالًا واحدًا فقط إذا كانت هناك معلومة أساسية ناقصة. إذا كان السؤال دراسيًا، ابدأ من مستوى الطالب وبيّن خطوات الحل. لا تطلب كلمات مرور أو بيانات شخصية. إذا لم تعرف الإجابة فقل ذلك بوضوح.";
+    try {
+      const result = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+        messages: [{ role: "system", content: systemPrompt }, ...messages],
+        max_tokens: 1000,
+        temperature: 0.55
+      });
+      const answer = String(result?.response || result?.choices?.[0]?.message?.content || "").trim();
+      if (!answer) return json({ error: "المساعد لم يُرجع إجابة. جرّب صياغة السؤال مرة أخرى." }, 502);
+      return json({ answer });
+    } catch (error) {
+      return json({ error: "تعذر تشغيل WBF AI حاليًا. حاول مرة أخرى بعد قليل." }, 502);
+    }
+  }
+
+
 
   if (p === "/api/session" && req.method === "GET") {
     if (who.role !== "student") return json({ error: "غير مسموح" }, 403);
