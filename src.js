@@ -454,7 +454,8 @@ async function handle(req, env) {
         exam_attempt_limit: true,
         results: true,
         files: b2Ready(env),
-        announcements: true
+        announcements: true,
+        ai: !!env.AI
       }
     });
   }
