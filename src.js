@@ -1541,8 +1541,12 @@ async function handle(req, env) {
       }, 502);
     }
 
-    await env.DB.prepare("DELETE FROM ai_file_chunks WHERE file_id=?").bind(f.id).run();
-    await env.DB.prepare("DELETE FROM ai_file_index WHERE file_id=?").bind(f.id).run();
+    try {
+      await env.DB.prepare("DELETE FROM ai_file_chunks WHERE file_id=?").bind(f.id).run();
+      await env.DB.prepare("DELETE FROM ai_file_index WHERE file_id=?").bind(f.id).run();
+    } catch (indexCleanupError) {
+      console.error("WBF AI index cleanup skipped:", indexCleanupError);
+    }
     await env.DB.prepare(
       "DELETE FROM file_targets WHERE file_id=?"
     ).bind(f.id).run();
