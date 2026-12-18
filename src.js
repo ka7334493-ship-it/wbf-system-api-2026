@@ -437,7 +437,7 @@ async function searchAiDocuments(env, who, question) {
   const sql = "SELECT c.content,c.page_number,f.id AS file_id,f.title,f.subject,f.category " +
     "FROM ai_file_chunks c JOIN files f ON f.id=c.file_id " +
     "WHERE (" + matches + ")" + scope +
-    " ORDER BY (" + score + ") DESC, f.created_at DESC LIMIT 6";
+    " ORDER BY (" + score + ") DESC, f.created_at DESC LIMIT 5";
   const values = [...likeValues, ...scopeValues, ...likeValues];
   const result = await env.DB.prepare(sql).bind(...values).all();
   return result.results || [];
@@ -663,6 +663,16 @@ async function handle(req, env) {
     if (!Number(count?.n || 0)) return json({ error: "لم يتم حفظ أي نص من الملف" }, 400);
     await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'ready',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL) ON CONFLICT(file_id) DO UPDATE SET status='ready',page_count=excluded.page_count,chunk_count=excluded.chunk_count,indexed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,error_message=NULL").bind(file.id, pages, Number(count.n)).run();
     return json({ ok: true, status: "ready", page_count: pages, chunk_count: Number(count.n) });
+  }
+
+  if (p === "/api/ai/index/fail" && req.method === "POST") {
+    if (!["admin", "teacher"].includes(who.role)) return json({ error: "غير مسموح" }, 403);
+    const b = await req.json();
+    const file = await env.DB.prepare("SELECT id,class_id FROM files WHERE id=?").bind(String(b.file_id || "")).first();
+    if (!file) return json({ error: "الملف غير موجود" }, 404);
+    if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية هذا الملف" }, 403);
+    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,updated_at,error_message) VALUES(?,'failed',CURRENT_TIMESTAMP,?) ON CONFLICT(file_id) DO UPDATE SET status='failed',updated_at=CURRENT_TIMESTAMP,error_message=excluded.error_message").bind(file.id,String(b.error || "تعذر استخراج النص").slice(0,300)).run();
+    return json({ ok: true, status: "failed" });
   }
 
   if (p === "/api/ai/index/files" && req.method === "GET") {
