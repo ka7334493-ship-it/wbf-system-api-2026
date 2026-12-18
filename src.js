@@ -377,6 +377,72 @@ async function needB2(env) {
 }
 
 
+
+function aiSearchTerms(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .toLocaleLowerCase("ar")
+    .replace(/[^\\p{L}\\p{N}]+/gu, " ")
+    .trim()
+    .split(/\\s+/)
+    .filter(x => x.length > 1)
+    .slice(0, 8);
+}
+
+async function aiCanIndexFile(env, who, file) {
+  if (!file || !who) return false;
+  if (who.role === "admin") return true;
+  if (who.role !== "teacher") return false;
+  if (file.class_id !== "all") {
+    return await teacherHasClass(env, who, file.class_id);
+  }
+  const classes = (await env.DB.prepare(
+    "SELECT class_id FROM teacher_classes WHERE teacher_id=?"
+  ).bind(who.sub).all()).results.map(x => String(x.class_id));
+  if (!classes.length && who.class_id) classes.push(String(who.class_id));
+  if (!classes.length) return false;
+  const marks = classes.map(() => "?").join(",");
+  const row = await env.DB.prepare(
+    "SELECT 1 AS ok FROM file_targets WHERE file_id=? AND class_id IN (" + marks + ") LIMIT 1"
+  ).bind(file.id, ...classes).first();
+  return !!row;
+}
+
+async function searchAiDocuments(env, who, question) {
+  const terms = aiSearchTerms(question);
+  if (!terms.length) return [];
+  const matches = terms.map(() => "c.content LIKE ?").join(" OR ");
+  const score = terms.map(() => "(CASE WHEN c.content LIKE ? THEN 1 ELSE 0 END)").join(" + ");
+  const likeValues = terms.map(x => "%" + x + "%");
+  let scope = "";
+  let scopeValues = [];
+  if (who.role === "student") {
+    const cls = String(who.class_id || "");
+    if (!["11", "12", "13"].includes(cls)) return [];
+    scope = " AND (f.class_id=? OR (f.class_id='all' AND EXISTS (SELECT 1 FROM file_targets ft WHERE ft.file_id=f.id AND ft.class_id=?)))";
+    scopeValues = [cls, cls];
+  } else if (who.role === "teacher") {
+    let classes = (await env.DB.prepare(
+      "SELECT class_id FROM teacher_classes WHERE teacher_id=?"
+    ).bind(who.sub).all()).results.map(x => String(x.class_id));
+    if (!classes.length && who.class_id) classes = [String(who.class_id)];
+    classes = [...new Set(classes.filter(x => ["11","12","13"].includes(x)))];
+    if (!classes.length) return [];
+    const marks = classes.map(() => "?").join(",");
+    scope = " AND (f.class_id IN (" + marks + ") OR (f.class_id='all' AND EXISTS (SELECT 1 FROM file_targets ft WHERE ft.file_id=f.id AND ft.class_id IN (" + marks + "))))";
+    scopeValues = [...classes, ...classes];
+  } else if (who.role !== "admin") {
+    return [];
+  }
+  const sql = "SELECT c.content,c.page_number,f.id AS file_id,f.title,f.subject,f.category " +
+    "FROM ai_file_chunks c JOIN files f ON f.id=c.file_id " +
+    "WHERE (" + matches + ")" + scope +
+    " ORDER BY (" + score + ") DESC, f.created_at DESC LIMIT 6";
+  const values = [...likeValues, ...scopeValues, ...likeValues];
+  const result = await env.DB.prepare(sql).bind(...values).all();
+  return result.results || [];
+}
+
 // المعالج الرئيسي
 
 async function handle(req, env) {
@@ -547,6 +613,64 @@ async function handle(req, env) {
     return json({ error: "يلزم تسجيل الدخول" }, 401);
   }
 
+
+  // WBF AI document indexing — teachers can index only files in their assigned classes.
+  const aiIndexStart = p === "/api/ai/index/start" && req.method === "POST";
+  if (aiIndexStart) {
+    if (!["admin", "teacher"].includes(who.role)) return json({ error: "غير مسموح" }, 403);
+    const b = await req.json();
+    const file = await env.DB.prepare("SELECT id,class_id FROM files WHERE id=?").bind(String(b.file_id || "")).first();
+    if (!file) return json({ error: "الملف غير موجود" }, 404);
+    if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية فهرسة هذا الملف" }, 403);
+    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'processing',0,0,NULL,CURRENT_TIMESTAMP,NULL) ON CONFLICT(file_id) DO UPDATE SET status='processing',page_count=0,chunk_count=0,indexed_at=NULL,updated_at=CURRENT_TIMESTAMP,error_message=NULL").bind(file.id).run();
+    await env.DB.prepare("DELETE FROM ai_file_chunks WHERE file_id=?").bind(file.id).run();
+    return json({ ok: true, status: "processing" });
+  }
+
+  if (p === "/api/ai/index/chunk" && req.method === "POST") {
+    if (!["admin", "teacher"].includes(who.role)) return json({ error: "غير مسموح" }, 403);
+    const b = await req.json();
+    const file = await env.DB.prepare("SELECT id,class_id FROM files WHERE id=?").bind(String(b.file_id || "")).first();
+    if (!file) return json({ error: "الملف غير موجود" }, 404);
+    if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية فهرسة هذا الملف" }, 403);
+    const chunks = Array.isArray(b.chunks) ? b.chunks : [];
+    if (!chunks.length || chunks.length > 20) return json({ error: "أرسل من 1 إلى 20 مقطعًا في كل دفعة" }, 400);
+    const state = await env.DB.prepare("SELECT status FROM ai_file_index WHERE file_id=?").bind(file.id).first();
+    if (!state || state.status !== "processing") return json({ error: "ابدأ الفهرسة أولًا" }, 409);
+    const statements = [];
+    for (const item of chunks) {
+      const page = Number(item?.page_number);
+      const index = Number(item?.chunk_index);
+      const content = String(item?.content || "").trim();
+      if (!Number.isInteger(page) || page < 1 || page > 10000 || !Number.isInteger(index) || index < 0 || index > 1000 || !content || content.length > 4500) {
+        return json({ error: "بيانات أحد المقاطع غير صالحة" }, 400);
+      }
+      statements.push(env.DB.prepare("INSERT INTO ai_file_chunks(id,file_id,page_number,chunk_index,content) VALUES(?,?,?,?,?) ON CONFLICT(file_id,page_number,chunk_index) DO UPDATE SET content=excluded.content").bind(id(), file.id, page, index, content));
+    }
+    await env.DB.batch(statements);
+    return json({ ok: true, saved: statements.length });
+  }
+
+  if (p === "/api/ai/index/complete" && req.method === "POST") {
+    if (!["admin", "teacher"].includes(who.role)) return json({ error: "غير مسموح" }, 403);
+    const b = await req.json();
+    const file = await env.DB.prepare("SELECT id,class_id FROM files WHERE id=?").bind(String(b.file_id || "")).first();
+    if (!file) return json({ error: "الملف غير موجود" }, 404);
+    if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية فهرسة هذا الملف" }, 403);
+    const pages = Number(b.page_count);
+    if (!Number.isInteger(pages) || pages < 1 || pages > 10000) return json({ error: "عدد الصفحات غير صالح" }, 400);
+    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM ai_file_chunks WHERE file_id=?").bind(file.id).first();
+    if (!Number(count?.n || 0)) return json({ error: "لم يتم حفظ أي نص من الملف" }, 400);
+    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'ready',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL) ON CONFLICT(file_id) DO UPDATE SET status='ready',page_count=excluded.page_count,chunk_count=excluded.chunk_count,indexed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,error_message=NULL").bind(file.id, pages, Number(count.n)).run();
+    return json({ ok: true, status: "ready", page_count: pages, chunk_count: Number(count.n) });
+  }
+
+  if (p === "/api/ai/index/files" && req.method === "GET") {
+    if (who.role !== "admin") return json({ error: "هذه القائمة لقائد المنظومة فقط" }, 403);
+    const { results } = await env.DB.prepare("SELECT f.id,f.class_id,f.subject,f.category,f.title,f.size,f.mime,COALESCE(i.status,'pending') AS index_status,COALESCE(i.page_count,0) AS page_count,COALESCE(i.chunk_count,0) AS chunk_count,i.updated_at FROM files f LEFT JOIN ai_file_index i ON i.file_id=f.id ORDER BY f.created_at DESC").all();
+    return json({ files: results });
+  }
+
   // WBF AI chat — authenticated, role-aware, and rate-limited.
   if (p === "/api/ai/chat" && req.method === "POST") {
     if (!env.AI || typeof env.AI.run !== "function") {
@@ -585,7 +709,18 @@ async function handle(req, env) {
       : who.role === "teacher"
       ? "أنت مساعد WBF للمعلمين. ساعد في شرح المناهج، إعداد أمثلة وأسئلة تدريبية وخطط مراجعة، مع الدقة والوضوح. لا تختلق معلومات عن طلاب أو بيانات المنظومة."
       : "أنت مساعد WBF الإداري. ساعد في تنظيم العمل والأفكار وشرح خصائص المنظومة. لا تدّعِ الوصول إلى بيانات أو سجلات غير موجودة في المحادثة.";
-    const systemPrompt = roleGuide + " تحدث بالعربية المصرية البسيطة عندما يناسب السياق. كن ودودًا وخفيف الظل دون مبالغة، ونظّم الإجابة بعناوين ونقاط عند الحاجة. اشرح المصطلحات ببساطة، واسأل سؤالًا واحدًا فقط إذا كانت هناك معلومة أساسية ناقصة. إذا كان السؤال دراسيًا، ابدأ من مستوى الطالب وبيّن خطوات الحل. لا تطلب كلمات مرور أو بيانات شخصية. إذا لم تعرف الإجابة فقل ذلك بوضوح.";
+    const latestQuestion = messages[messages.length - 1].content;
+    let documentContext = "";
+    try {
+      const documents = await searchAiDocuments(env, who, latestQuestion);
+      if (documents.length) {
+        documentContext = "\\n\\nمقاطع مسترجعة من ملفات مكتبة WBF المسموح لك بالاطلاع عليها. استخدمها عند ارتباطها بالسؤال فقط، ولا تنسب معلومة إليها إن لم ترد فيها. اذكر المصدر ورقم الصفحة في الإجابة. إذا لم تكفِ المقاطع، وضّح ذلك ولا تخترع نصًا من الكتاب:\\n" +
+          documents.map((d, i) => "[" + (i + 1) + "] " + d.title + " — " + d.subject + " — " + d.category + " — صفحة " + d.page_number + "\\n" + d.content).join("\\n\\n");
+      }
+    } catch (indexError) {
+      console.error("WBF AI document retrieval failed:", indexError);
+    }
+    const systemPrompt = roleGuide + documentContext + " تحدث بالعربية المصرية البسيطة عندما يناسب السياق. كن ودودًا وخفيف الظل دون مبالغة، ونظّم الإجابة بعناوين ونقاط عند الحاجة. اشرح المصطلحات ببساطة، واسأل سؤالًا واحدًا فقط إذا كانت هناك معلومة أساسية ناقصة. إذا كان السؤال دراسيًا، ابدأ من مستوى الطالب وبيّن خطوات الحل. لا تطلب كلمات مرور أو بيانات شخصية. إذا لم تعرف الإجابة فقل ذلك بوضوح.";
     try {
       const model = "@cf/meta/llama-3.1-8b-instruct-fast";
       const input = {
