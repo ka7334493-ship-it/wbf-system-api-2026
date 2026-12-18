@@ -435,7 +435,7 @@ async function searchAiDocuments(env, who, question) {
     return [];
   }
   const sql = "SELECT c.content,c.page_number,f.id AS file_id,f.title,f.subject,f.category " +
-    "FROM ai_file_chunks c JOIN files f ON f.id=c.file_id " +
+    "FROM ai_file_chunks c JOIN files f ON f.id=c.file_id JOIN ai_file_index ix ON ix.file_id=f.id AND ix.status='ready' " +
     "WHERE (" + matches + ")" + scope +
     " ORDER BY (" + score + ") DESC, f.created_at DESC LIMIT 5";
   const values = [...likeValues, ...scopeValues, ...likeValues];
@@ -1541,6 +1541,8 @@ async function handle(req, env) {
       }, 502);
     }
 
+    await env.DB.prepare("DELETE FROM ai_file_chunks WHERE file_id=?").bind(f.id).run();
+    await env.DB.prepare("DELETE FROM ai_file_index WHERE file_id=?").bind(f.id).run();
     await env.DB.prepare(
       "DELETE FROM file_targets WHERE file_id=?"
     ).bind(f.id).run();
