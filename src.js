@@ -725,7 +725,7 @@ async function handle(req, env) {
       const documents = await searchAiDocuments(env, who, latestQuestion);
       if (documents.length) {
         documentContext = "\n\nمقاطع مسترجعة من ملفات مكتبة WBF المسموح لك بالاطلاع عليها. استخدمها عند ارتباطها بالسؤال فقط، ولا تنسب معلومة إليها إن لم ترد فيها. اذكر المصدر ورقم الصفحة في الإجابة. إذا لم تكفِ المقاطع، وضّح ذلك ولا تخترع نصًا من الكتاب:\n" +
-          documents.map((d, i) => "[" + (i + 1) + "] " + d.title + " — " + d.subject + " — " + d.category + " — صفحة " + d.page_number + "\\n" + d.content).join("\\n\\n");
+          documents.map((d, i) => "[" + (i + 1) + "] " + d.title + " — " + d.subject + " — " + d.category + " — صفحة " + d.page_number + "\n" + String(d.content || "").slice(0, 1800)).join("\n\n");
       }
     } catch (indexError) {
       console.error("WBF AI document retrieval failed:", indexError);
