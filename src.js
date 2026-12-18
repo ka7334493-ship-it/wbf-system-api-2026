@@ -697,12 +697,24 @@ async function handle(req, env) {
     for (const item of incoming) {
       const role = item?.role;
       const content = String(item?.content || "").trim();
-      if (!["user", "assistant"].includes(role) || !content || content.length > 5000) {
-        return json({ error: "إحدى رسائل المحادثة غير صالحة أو طويلة جدًا." }, 400);
+      if (!["user", "assistant"].includes(role)) {
+        return json({ error: "إحدى رسائل المحادثة غير صالحة." }, 400);
       }
-      messages.push({ role, content });
+      // Some clients create an empty assistant bubble before starting the request.
+      // It is a UI placeholder, not conversation content, so ignore it.
+      if (role === "assistant" && !content) continue;
+      if (role === "user" && !content) {
+        return json({ error: "اكتب رسالتك أولًا." }, 400);
+      }
+      // Keep older assistant replies within the context limit without rejecting
+      // a new, short user message because of a previously long answer.
+      const safeContent = role === "assistant" ? content.slice(-5000) : content;
+      if (safeContent.length > 5000) {
+        return json({ error: "رسالتك طويلة جدًا. اختصرها قليلًا ثم حاول مجددًا." }, 400);
+      }
+      messages.push({ role, content: safeContent });
     }
-    if (messages[messages.length - 1].role !== "user") {
+    if (!messages.length || messages[messages.length - 1].role !== "user") {
       return json({ error: "اكتب رسالة جديدة أولًا." }, 400);
     }
 
