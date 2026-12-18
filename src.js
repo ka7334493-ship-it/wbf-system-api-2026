@@ -636,7 +636,7 @@ async function handle(req, env) {
       : "أنت مساعد WBF الإداري. ساعد في تنظيم العمل والأفكار وشرح خصائص المنظومة. لا تدّعِ الوصول إلى بيانات أو سجلات غير موجودة في المحادثة.";
     const systemPrompt = roleGuide + " تحدث بالعربية المصرية البسيطة عندما يناسب السياق. كن ودودًا وخفيف الظل دون مبالغة، ونظّم الإجابة بعناوين ونقاط عند الحاجة. اشرح المصطلحات ببساطة، واسأل سؤالًا واحدًا فقط إذا كانت هناك معلومة أساسية ناقصة. إذا كان السؤال دراسيًا، ابدأ من مستوى الطالب وبيّن خطوات الحل. لا تطلب كلمات مرور أو بيانات شخصية. إذا لم تعرف الإجابة فقل ذلك بوضوح.";
     try {
-      const result = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+      const result = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
         messages: [{ role: "system", content: systemPrompt }, ...messages],
         max_tokens: 1000,
         temperature: 0.55
@@ -645,7 +645,9 @@ async function handle(req, env) {
       if (!answer) return json({ error: "المساعد لم يُرجع إجابة. جرّب صياغة السؤال مرة أخرى." }, 502);
       return json({ answer });
     } catch (error) {
-      return json({ error: "تعذر تشغيل WBF AI حاليًا. حاول مرة أخرى بعد قليل." }, 502);
+      console.error("WBF AI inference failed:", error);
+      const detail = String(error?.message || "خطأ غير معروف").slice(0, 180);
+      return json({ error: "تعذر تشغيل WBF AI: " + detail }, 502);
     }
   }
 
