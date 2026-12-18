@@ -382,9 +382,9 @@ function aiSearchTerms(value) {
   return String(value || "")
     .normalize("NFKC")
     .toLocaleLowerCase("ar")
-    .replace(/[^\\p{L}\\p{N}]+/gu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim()
-    .split(/\\s+/)
+    .split(/\s+/)
     .filter(x => x.length > 1)
     .slice(0, 8);
 }
@@ -724,7 +724,7 @@ async function handle(req, env) {
     try {
       const documents = await searchAiDocuments(env, who, latestQuestion);
       if (documents.length) {
-        documentContext = "\\n\\nمقاطع مسترجعة من ملفات مكتبة WBF المسموح لك بالاطلاع عليها. استخدمها عند ارتباطها بالسؤال فقط، ولا تنسب معلومة إليها إن لم ترد فيها. اذكر المصدر ورقم الصفحة في الإجابة. إذا لم تكفِ المقاطع، وضّح ذلك ولا تخترع نصًا من الكتاب:\\n" +
+        documentContext = "\n\nمقاطع مسترجعة من ملفات مكتبة WBF المسموح لك بالاطلاع عليها. استخدمها عند ارتباطها بالسؤال فقط، ولا تنسب معلومة إليها إن لم ترد فيها. اذكر المصدر ورقم الصفحة في الإجابة. إذا لم تكفِ المقاطع، وضّح ذلك ولا تخترع نصًا من الكتاب:\n" +
           documents.map((d, i) => "[" + (i + 1) + "] " + d.title + " — " + d.subject + " — " + d.category + " — صفحة " + d.page_number + "\\n" + d.content).join("\\n\\n");
       }
     } catch (indexError) {
