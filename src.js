@@ -636,11 +636,30 @@ async function handle(req, env) {
       : "أنت مساعد WBF الإداري. ساعد في تنظيم العمل والأفكار وشرح خصائص المنظومة. لا تدّعِ الوصول إلى بيانات أو سجلات غير موجودة في المحادثة.";
     const systemPrompt = roleGuide + " تحدث بالعربية المصرية البسيطة عندما يناسب السياق. كن ودودًا وخفيف الظل دون مبالغة، ونظّم الإجابة بعناوين ونقاط عند الحاجة. اشرح المصطلحات ببساطة، واسأل سؤالًا واحدًا فقط إذا كانت هناك معلومة أساسية ناقصة. إذا كان السؤال دراسيًا، ابدأ من مستوى الطالب وبيّن خطوات الحل. لا تطلب كلمات مرور أو بيانات شخصية. إذا لم تعرف الإجابة فقل ذلك بوضوح.";
     try {
-      const result = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
+      const model = "@cf/meta/llama-3.1-8b-instruct-fast";
+      const input = {
         messages: [{ role: "system", content: systemPrompt }, ...messages],
         max_tokens: 1000,
         temperature: 0.55
-      });
+      };
+
+      // Streaming is opt-in so older clients keep receiving the original JSON response.
+      if (body.stream === true) {
+        const stream = await env.AI.run(model, { ...input, stream: true });
+        if (!stream || typeof stream.getReader !== "function") {
+          throw new Error("خدمة البث المباشر لم تُرجع تدفقًا صالحًا.");
+        }
+        return new Response(stream, {
+          headers: {
+            ...cors,
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no"
+          }
+        });
+      }
+
+      const result = await env.AI.run(model, input);
       const answer = String(result?.response || result?.choices?.[0]?.message?.content || "").trim();
       if (!answer) return json({ error: "المساعد لم يُرجع إجابة. جرّب صياغة السؤال مرة أخرى." }, 502);
       return json({ answer });
