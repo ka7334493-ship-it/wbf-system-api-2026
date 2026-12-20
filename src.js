@@ -664,7 +664,7 @@ async function handle(req, env) {
     const file = await env.DB.prepare("SELECT id,class_id FROM files WHERE id=?").bind(String(b.file_id || "")).first();
     if (!file) return json({ error: "الملف غير موجود" }, 404);
     if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية فهرسة هذا الملف" }, 403);
-    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'processing',0,0,NULL,CURRENT_TIMESTAMP,NULL) ON CONFLICT(file_id) DO UPDATE SET status='processing',page_count=0,chunk_count=0,indexed_at=NULL,updated_at=CURRENT_TIMESTAMP,error_message=NULL").bind(file.id).run();
+    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'processing',0,0,NULL,CURRENT_TIMESTAMP,'') ON CONFLICT(file_id) DO UPDATE SET status='processing',page_count=0,chunk_count=0,indexed_at=NULL,updated_at=CURRENT_TIMESTAMP,error_message=''").bind(file.id).run();
     await env.DB.prepare("DELETE FROM ai_file_chunks WHERE file_id=?").bind(file.id).run();
     return json({ ok: true, status: "processing" });
   }
@@ -679,6 +679,14 @@ async function handle(req, env) {
     if (!chunks.length || chunks.length > 20) return json({ error: "أرسل من 1 إلى 20 مقطعًا في كل دفعة" }, 400);
     const state = await env.DB.prepare("SELECT status FROM ai_file_index WHERE file_id=?").bind(file.id).first();
     if (!state || state.status !== "processing") return json({ error: "ابدأ الفهرسة أولًا" }, 409);
+    const columnInfo = await env.DB.prepare("PRAGMA table_info(ai_file_chunks)").all();
+    const columnNames = (columnInfo.results || []).map(column => column.name);
+    const chunkOrderColumn = columnNames.includes("chunk_index")
+      ? "chunk_index"
+      : columnNames.includes("chunk_number")
+      ? "chunk_number"
+      : "";
+    if (!chunkOrderColumn) return json({ error: "بنية جدول فهرسة الملفات غير مكتملة. راجع ترحيل قاعدة البيانات." }, 503);
     const statements = [];
     for (const item of chunks) {
       const page = Number(item?.page_number);
@@ -687,7 +695,7 @@ async function handle(req, env) {
       if (!Number.isInteger(page) || page < 1 || page > 10000 || !Number.isInteger(index) || index < 0 || index > 1000 || !content || content.length > 4500) {
         return json({ error: "بيانات أحد المقاطع غير صالحة" }, 400);
       }
-      statements.push(env.DB.prepare("INSERT INTO ai_file_chunks(id,file_id,page_number,chunk_index,content) VALUES(?,?,?,?,?) ON CONFLICT(file_id,page_number,chunk_index) DO UPDATE SET content=excluded.content").bind(id(), file.id, page, index, content));
+      statements.push(env.DB.prepare("INSERT INTO ai_file_chunks(id,file_id,page_number," + chunkOrderColumn + ",content) VALUES(?,?,?,?,?) ON CONFLICT(file_id,page_number," + chunkOrderColumn + ") DO UPDATE SET content=excluded.content").bind(id(), file.id, page, index, content));
     }
     await env.DB.batch(statements);
     return json({ ok: true, saved: statements.length });
@@ -703,7 +711,7 @@ async function handle(req, env) {
     if (!Number.isInteger(pages) || pages < 1 || pages > 10000) return json({ error: "عدد الصفحات غير صالح" }, 400);
     const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM ai_file_chunks WHERE file_id=?").bind(file.id).first();
     if (!Number(count?.n || 0)) return json({ error: "لم يتم حفظ أي نص من الملف" }, 400);
-    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'ready',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL) ON CONFLICT(file_id) DO UPDATE SET status='ready',page_count=excluded.page_count,chunk_count=excluded.chunk_count,indexed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,error_message=NULL").bind(file.id, pages, Number(count.n)).run();
+    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'ready',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'') ON CONFLICT(file_id) DO UPDATE SET status='ready',page_count=excluded.page_count,chunk_count=excluded.chunk_count,indexed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,error_message=''").bind(file.id, pages, Number(count.n)).run();
     return json({ ok: true, status: "ready", page_count: pages, chunk_count: Number(count.n) });
   }
 
