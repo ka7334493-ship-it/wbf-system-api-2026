@@ -1,6 +1,6 @@
 name = "wbf-system-api-2026"
 main = "src.js"
-compatibility_date = "2026-12-06"
+compatibility_date = "2026-12-19"
 
 [[d1_databases]]
 binding = "DB"
