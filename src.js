@@ -435,7 +435,7 @@ async function searchAiDocuments(env, who, question) {
     return [];
   }
   const sql = "SELECT c.content,c.page_number,f.id AS file_id,f.title,f.subject,f.category " +
-    "FROM ai_file_chunks c JOIN files f ON f.id=c.file_id JOIN ai_file_index ix ON ix.file_id=f.id AND ix.status='ready' " +
+    "FROM ai_file_chunks c JOIN files f ON f.id=c.file_id JOIN ai_file_index ix ON ix.file_id=f.id AND ix.status IN ('ready','processing') " +
     "WHERE (" + matches + ")" + scope +
     " ORDER BY (" + score + ") DESC, f.created_at DESC LIMIT 5";
   const values = [...likeValues, ...scopeValues, ...likeValues];
@@ -444,7 +444,8 @@ async function searchAiDocuments(env, who, question) {
 }
 
 
-async function buildAdminAiDataContext(env, question) {
+async function buildAdminAiDataContext(env, question, who) {
+  if (!who || who.role !== "admin") return "";
   const dataIntent = /طالب|الطلاب|طلاب|نتيج|درج|امتحان|الفصل|الفصول|إحصائ|احصائ|أداء|اداء|مستوى|متوسط|بيان/.test(String(question || ""));
   if (!dataIntent) return "";
 
@@ -676,8 +677,10 @@ async function handle(req, env) {
     const file = await env.DB.prepare("SELECT id,class_id FROM files WHERE id=?").bind(String(b.file_id || "")).first();
     if (!file) return json({ error: "الملف غير موجود" }, 404);
     if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية فهرسة هذا الملف" }, 403);
-    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'processing',0,0,NULL,CURRENT_TIMESTAMP,'') ON CONFLICT(file_id) DO UPDATE SET status='processing',page_count=0,chunk_count=0,indexed_at=NULL,updated_at=CURRENT_TIMESTAMP,error_message=''").bind(file.id).run();
-    await env.DB.prepare("DELETE FROM ai_file_chunks WHERE file_id=?").bind(file.id).run();
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_file_chunks_staging (id TEXT PRIMARY KEY,file_id TEXT NOT NULL,page_number INTEGER NOT NULL,chunk_index INTEGER NOT NULL,content TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,UNIQUE(file_id,page_number,chunk_index))").run();
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_ai_file_chunks_staging_file ON ai_file_chunks_staging(file_id)").run();
+    await env.DB.prepare("DELETE FROM ai_file_chunks_staging WHERE file_id=?").bind(file.id).run();
+    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'processing',0,0,NULL,CURRENT_TIMESTAMP,'') ON CONFLICT(file_id) DO UPDATE SET status='processing',updated_at=CURRENT_TIMESTAMP,error_message=''").bind(file.id).run();
     return json({ ok: true, status: "processing" });
   }
 
@@ -691,14 +694,6 @@ async function handle(req, env) {
     if (!chunks.length || chunks.length > 20) return json({ error: "أرسل من 1 إلى 20 مقطعًا في كل دفعة" }, 400);
     const state = await env.DB.prepare("SELECT status FROM ai_file_index WHERE file_id=?").bind(file.id).first();
     if (!state || state.status !== "processing") return json({ error: "ابدأ الفهرسة أولًا" }, 409);
-    const chunkTable = await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='ai_file_chunks'").first();
-    const chunkSchema = String(chunkTable?.sql || "");
-    const chunkOrderColumn = chunkSchema.includes("chunk_index")
-      ? "chunk_index"
-      : chunkSchema.includes("chunk_number")
-      ? "chunk_number"
-      : "";
-    if (!chunkOrderColumn) return json({ error: "بنية جدول فهرسة الملفات غير مكتملة. راجع ترحيل قاعدة البيانات." }, 503);
     const statements = [];
     for (const item of chunks) {
       const page = Number(item?.page_number);
@@ -707,7 +702,7 @@ async function handle(req, env) {
       if (!Number.isInteger(page) || page < 1 || page > 10000 || !Number.isInteger(index) || index < 0 || index > 1000 || !content || content.length > 4500) {
         return json({ error: "بيانات أحد المقاطع غير صالحة" }, 400);
       }
-      statements.push(env.DB.prepare("INSERT INTO ai_file_chunks(id,file_id,page_number," + chunkOrderColumn + ",content) VALUES(?,?,?,?,?) ON CONFLICT(file_id,page_number," + chunkOrderColumn + ") DO UPDATE SET content=excluded.content").bind(id(), file.id, page, index, content));
+      statements.push(env.DB.prepare("INSERT INTO ai_file_chunks_staging(id,file_id,page_number,chunk_index,content) VALUES(?,?,?,?,?) ON CONFLICT(file_id,page_number,chunk_index) DO UPDATE SET content=excluded.content").bind(id(), file.id, page, index, content));
     }
     await env.DB.batch(statements);
     return json({ ok: true, saved: statements.length });
@@ -721,9 +716,20 @@ async function handle(req, env) {
     if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية فهرسة هذا الملف" }, 403);
     const pages = Number(b.page_count);
     if (!Number.isInteger(pages) || pages < 1 || pages > 10000) return json({ error: "عدد الصفحات غير صالح" }, 400);
-    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM ai_file_chunks WHERE file_id=?").bind(file.id).first();
+    const state = await env.DB.prepare("SELECT status FROM ai_file_index WHERE file_id=?").bind(file.id).first();
+    if (!state || state.status !== "processing") return json({ error: "عملية الفهرسة غير نشطة" }, 409);
+    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM ai_file_chunks_staging WHERE file_id=?").bind(file.id).first();
     if (!Number(count?.n || 0)) return json({ error: "لم يتم حفظ أي نص من الملف" }, 400);
-    await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'ready',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'') ON CONFLICT(file_id) DO UPDATE SET status='ready',page_count=excluded.page_count,chunk_count=excluded.chunk_count,indexed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,error_message=''").bind(file.id, pages, Number(count.n)).run();
+    const chunkTable = await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='ai_file_chunks'").first();
+    const chunkSchema = String(chunkTable?.sql || "");
+    const chunkOrderColumn = chunkSchema.includes("chunk_index") ? "chunk_index" : chunkSchema.includes("chunk_number") ? "chunk_number" : "";
+    if (!chunkOrderColumn) return json({ error: "بنية جدول فهرسة الملفات غير مكتملة. راجع ترحيل قاعدة البيانات." }, 503);
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM ai_file_chunks WHERE file_id=?").bind(file.id),
+      env.DB.prepare("INSERT INTO ai_file_chunks(id,file_id,page_number," + chunkOrderColumn + ",content) SELECT id,file_id,page_number,chunk_index,content FROM ai_file_chunks_staging WHERE file_id=?").bind(file.id),
+      env.DB.prepare("DELETE FROM ai_file_chunks_staging WHERE file_id=?").bind(file.id),
+      env.DB.prepare("INSERT INTO ai_file_index(file_id,status,page_count,chunk_count,indexed_at,updated_at,error_message) VALUES(?,'ready',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'') ON CONFLICT(file_id) DO UPDATE SET status='ready',page_count=excluded.page_count,chunk_count=excluded.chunk_count,indexed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP,error_message=''").bind(file.id, pages, Number(count.n))
+    ]);
     return json({ ok: true, status: "ready", page_count: pages, chunk_count: Number(count.n) });
   }
 
@@ -733,8 +739,14 @@ async function handle(req, env) {
     const file = await env.DB.prepare("SELECT id,class_id FROM files WHERE id=?").bind(String(b.file_id || "")).first();
     if (!file) return json({ error: "الملف غير موجود" }, 404);
     if (!(await aiCanIndexFile(env, who, file))) return json({ error: "لا تملك صلاحية هذا الملف" }, 403);
+    const previous = await env.DB.prepare("SELECT COUNT(*) AS n FROM ai_file_chunks WHERE file_id=?").bind(file.id).first();
+    await env.DB.prepare("DELETE FROM ai_file_chunks_staging WHERE file_id=?").bind(file.id).run();
+    if (Number(previous?.n || 0) > 0) {
+      await env.DB.prepare("UPDATE ai_file_index SET status='ready',updated_at=CURRENT_TIMESTAMP,error_message=? WHERE file_id=?").bind(("تعذر تحديث الفهرس؛ تم الاحتفاظ بالنسخة السابقة. " + String(b.error || "تعذر استخراج النص")).slice(0,300),file.id).run();
+      return json({ ok: true, status: "ready", preserved_previous: true });
+    }
     await env.DB.prepare("INSERT INTO ai_file_index(file_id,status,updated_at,error_message) VALUES(?,'failed',CURRENT_TIMESTAMP,?) ON CONFLICT(file_id) DO UPDATE SET status='failed',updated_at=CURRENT_TIMESTAMP,error_message=excluded.error_message").bind(file.id,String(b.error || "تعذر استخراج النص").slice(0,300)).run();
-    return json({ ok: true, status: "failed" });
+    return json({ ok: true, status: "failed", preserved_previous: false });
   }
 
   if (p === "/api/ai/index/files" && req.method === "GET") {
@@ -820,7 +832,7 @@ async function handle(req, env) {
     }
     let adminDataContext = "";
     if (who.role === "admin") {
-      try { adminDataContext = await buildAdminAiDataContext(env, latestQuestion); }
+      try { adminDataContext = await buildAdminAiDataContext(env, latestQuestion, who); }
       catch (dataError) { console.error("WBF Maestro AI data retrieval failed:", dataError); }
     }
     const adminDataGuide = who.role === "admin"
