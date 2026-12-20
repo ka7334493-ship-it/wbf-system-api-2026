@@ -445,7 +445,7 @@ async function searchAiDocuments(env, who, question) {
 
 
 async function buildAdminAiDataContext(env, question) {
-  const dataIntent = /طالب|الطلاب|طلاب|نتيج|درج|امتحان|الفصل|الفصول|إحصائ|احصائ|أداء|اداء|مستوى|متوسط/.test(String(question || ""));
+  const dataIntent = /طالب|الطلاب|طلاب|نتيج|درج|امتحان|الفصل|الفصول|إحصائ|احصائ|أداء|اداء|مستوى|متوسط|بيان/.test(String(question || ""));
   if (!dataIntent) return "";
 
   const [students, exams, results, average] = await Promise.all([
@@ -479,7 +479,7 @@ async function buildAdminAiDataContext(env, question) {
       for (const row of rows.results || []) {
         lines.push("نتيجة: " + row.exam_title + " — " + row.subject + " — " + row.score + "/" + row.total + " — " + row.created_at);
       }
-      if (!(users.results || []).length) lines.push("لا توجد نتائج مطابقة.");
+      if (!(rows.results || []).length) lines.push("لا توجد نتائج مسجلة لهذا الطالب.");
     }
   }
   return "\n\n" + lines.join("\n");
