@@ -463,6 +463,17 @@ async function buildAdminAiDataContext(env, question) {
     "عدد المحاولات التي حققت 90% فأكثر: " + Number(average?.above90 || 0)
   ];
 
+  if (/امتحان/.test(String(question || ""))) {
+    const examsList = await env.DB.prepare(
+      "SELECT e.title,e.subject,e.class_id,e.created_at,u.display_name AS teacher_name FROM exams e LEFT JOIN users u ON u.id=e.teacher_id ORDER BY e.created_at DESC LIMIT 10"
+    ).all();
+    lines.push("أحدث الامتحانات المسجلة:");
+    for (const exam of examsList.results || []) {
+      lines.push(exam.title + " — " + exam.subject + " — الفصل " + exam.class_id + " — المدرس: " + (exam.teacher_name || "غير محدد") + " — " + exam.created_at);
+    }
+    if (!(examsList.results || []).length) lines.push("لا توجد امتحانات مسجلة.");
+  }
+
   const terms = aiSearchTerms(question);
   const excluded = new Set(["الطلاب","طالب","طلاب","نتيجة","نتائج","درجات","درجة","امتحان","امتحانات","الفصل","الفصول","إحصائيات","احصائيات","أداء","اداء","مستوى","متوسط","عدد","كل","بيانات","اعرض","هات","عايز","عاوز","عندي","عندنا"]);
   const nameTerms = terms.filter(term => term.length > 2 && !excluded.has(term)).slice(0, 3);
@@ -471,6 +482,7 @@ async function buildAdminAiDataContext(env, question) {
     const users = await env.DB.prepare(
       "SELECT id,display_name,class_id FROM users WHERE role='student' AND enabled=1 AND (" + where + ") ORDER BY display_name LIMIT 5"
     ).bind(...nameTerms.map(term => "%" + term + "%")).all();
+    if (!(users.results || []).length) lines.push("لم يتم العثور على طالب يطابق الاسم المذكور. اطلب من المسؤول اسمًا أوضح بدل التخمين.");
     for (const student of users.results || []) {
       lines.push("مطابقة اسم طالب محتملة: " + student.display_name + " — الفصل: " + student.class_id);
       const rows = await env.DB.prepare(
