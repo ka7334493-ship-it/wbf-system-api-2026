@@ -681,9 +681,9 @@ async function handle(req, env) {
     if (!state || state.status !== "processing") return json({ error: "ابدأ الفهرسة أولًا" }, 409);
     const chunkTable = await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='ai_file_chunks'").first();
     const chunkSchema = String(chunkTable?.sql || "");
-    const chunkOrderColumn = /\\bchunk_index\\b/i.test(chunkSchema)
+    const chunkOrderColumn = chunkSchema.includes("chunk_index")
       ? "chunk_index"
-      : /\\bchunk_number\\b/i.test(chunkSchema)
+      : chunkSchema.includes("chunk_number")
       ? "chunk_number"
       : "";
     if (!chunkOrderColumn) return json({ error: "بنية جدول فهرسة الملفات غير مكتملة. راجع ترحيل قاعدة البيانات." }, 503);
