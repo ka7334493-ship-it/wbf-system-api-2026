@@ -472,6 +472,10 @@ function shouldSearchWbfWeb(question) {
 }
 
 async function searchWbfWeb(env, question) {
+  // Web Search API consumes AI Gateway credits. Keep it disabled unless the owner explicitly opts in.
+  if (env.WBF_WEB_SEARCH_ENABLED !== "true") {
+    throw new Error("البحث المباشر متوقف لتجنب أي تكلفة غير معتمدة.");
+  }
   if (!env.AI || typeof env.AI.websearch !== "function") {
     throw new Error("بحث الإنترنت غير متاح في إصدار ربط Workers AI الحالي.");
   }
